@@ -74,6 +74,18 @@ class SleepModeBackend(ABC):
         """Whether this backend can run on the current platform/driver."""
         return True
 
+    @classmethod
+    def preserves_kv_cache(cls, level: int = 1) -> bool:
+        """If True, KV cache contents survive `suspend(level)` and
+        `resume` bit-exact, so the engine may keep its prefix cache (block
+        hashes and free-block metadata) across sleep instead of resetting it.
+
+        A backend that unmaps or discards KV memory must return False. Backends
+        that keep KV memory mapped, back it with memory owned outside the
+        process, or offload and restore it can return True.
+        """
+        return False
+
 
 class CuMemBackend(SleepModeBackend):
     """Default backend.

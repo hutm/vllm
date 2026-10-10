@@ -8,6 +8,7 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
@@ -916,6 +917,12 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     core._kv_cache_reclaimable = False
     core.model_executor = MagicMock()
     core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
+    # the sleep path reads the sleep-mode backend from the model config
+    object.__setattr__(
+        core.vllm_config,
+        "model_config",
+        SimpleNamespace(sleep_mode_backend="cumem"),
+    )
     scheduler = MagicMock()
     core.scheduler = scheduler
     scheduler.has_requests.return_value = False
@@ -1392,6 +1399,12 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     core._kv_cache_reclaimable = False
     core.model_executor = MagicMock()
     core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
+    # the sleep path reads the sleep-mode backend from the model config
+    object.__setattr__(
+        core.vllm_config,
+        "model_config",
+        SimpleNamespace(sleep_mode_backend="cumem"),
+    )
     core.scheduler = MagicMock()
     core.scheduler.has_requests.side_effect = [True, True, False]
     core.batch_queue = None

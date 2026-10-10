@@ -205,8 +205,8 @@ hold only scratch that every replay writes before it reads. An allocation that
 still holds a live tensor is backed up and restored. The executables stay on
 the GPU; freeing them would need a recapture on wake.
 
-It needs the default `cumem` backend, CUDA or ROCm, and CUDA graphs; otherwise
-it has no effect.
+It needs a cuMem backend (`cumem` or `cumem_offload_kv`), CUDA or ROCm, and
+CUDA graphs; otherwise it has no effect.
 
 ```python
 llm = LLM("Qwen/Qwen3-8B", enable_sleep_mode=True, sleep_mode_offload_cudagraph=True)
@@ -237,7 +237,9 @@ or `vllm serve <model> --enable-sleep-mode --enable-nccl-comm-suspend`.
 #### Choosing a sleep-mode backend
 
 `sleep_mode_backend` selects how GPU memory is freed and restored. The default
-is the built-in `cumem` backend. Plugins can register other backends with
+is the built-in `cumem` backend. The built-in `cumem_offload_kv` backend also
+offloads the KV cache at level 1, so the prefix cache survives sleep. Plugins
+can register other backends with
 `SleepModeBackendFactory.register_backend` from a `vllm.general_plugins` entry
 point, and you select one by name:
 

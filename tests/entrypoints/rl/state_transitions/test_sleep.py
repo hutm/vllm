@@ -49,7 +49,23 @@ def test_sleep_route_response_and_engine_arguments(sleep_route_app, level):
         response = client.post("/sleep", params={"level": level})
     assert response.status_code == 200
     assert response.json() == {"status": "sleeping", "level": level}
-    app.state.engine_client.sleep.assert_awaited_once_with(level, "abort", True)
+    app.state.engine_client.sleep.assert_awaited_once_with(
+        level, "abort", True, clear_cache=None
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("clear_cache", [True, False])
+def test_sleep_route_forwards_clear_cache(sleep_route_app, clear_cache):
+    app, _ = sleep_route_app
+    with TestClient(app) as client:
+        response = client.post(
+            "/sleep", params={"clear_cache": str(clear_cache).lower()}
+        )
+    assert response.status_code == 200
+    app.state.engine_client.sleep.assert_awaited_once_with(
+        1, "abort", True, clear_cache=clear_cache
+    )
 
 
 @pytest.mark.cpu_test

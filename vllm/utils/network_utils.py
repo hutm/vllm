@@ -483,3 +483,18 @@ def zmq_socket_ctx(
         raise
     finally:
         ctx.destroy(linger=linger)
+
+
+def send_fd(sock: socket.socket, fd: int) -> None:
+    """Send one file descriptor over a connected Unix socket (SCM_RIGHTS)."""
+    socket.send_fds(sock, [b"F"], [fd])
+
+
+def recv_fd(sock: socket.socket) -> int:
+    """Receive the file descriptor `send_fd` sent; the caller closes it."""
+    data, fds, _, _ = socket.recv_fds(sock, 1, 1)
+    if data != b"F" or len(fds) != 1:
+        for fd in fds:
+            os.close(fd)
+        raise ConnectionError("expected one file descriptor")
+    return fds[0]

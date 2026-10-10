@@ -814,6 +814,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/distributed/test_packed_tensor.py
+    - pytest -v -s tests/distributed/test_weight_transfer_vmm_fd.py
   mirror:
     amd:
       automatic_shard: true

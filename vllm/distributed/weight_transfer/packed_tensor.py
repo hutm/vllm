@@ -406,14 +406,19 @@ def packed_nccl_broadcast_consumer(
 def local_rebuild_args(
     ipc_handle: dict[str, tuple], gpu_uuid: str, device_index: int
 ) -> list:
-    """`rebuild_cuda_tensor` args of this GPU's entry, on `device_index`."""
+    """`rebuild_cuda_tensor` args of this GPU's entry, on `device_index`.
+
+    A `vmm_fd` handle (see `vmm_fd_buffer`) is returned unchanged."""
+    from vllm.distributed.weight_transfer.vmm_fd_buffer import is_vmm_fd_handle
+
     if gpu_uuid not in ipc_handle:
         raise ValueError(
             f"IPC handle not found for GPU UUID {gpu_uuid}. "
             f"Available UUIDs: {list(ipc_handle.keys())}"
         )
     args = list(ipc_handle[gpu_uuid])
-    args[6] = device_index  # the exporter's device index
+    if not is_vmm_fd_handle(args):
+        args[6] = device_index  # the exporter's device index
     return args
 
 
@@ -437,6 +442,7 @@ def packed_ipc_producer(
     device_index: int,
     post_iter_func: Callable[[tuple[str, torch.Tensor]], torch.Tensor],
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+    vmm_fd: bool = False,
 ) -> Iterator[PackedIpcChunk]:
     """Pack tensors into one IPC buffer, refilled and yielded per chunk.
 
@@ -451,9 +457,14 @@ def packed_ipc_producer(
         post_iter_func: Applied to each (name, tensor) before packing.
         buffer_size_bytes: Chunk size; the IPC buffer grows up to it while the
             first chunk is packed.
+        vmm_fd: Share the buffer as a CUDA VMM allocation whose fd workers
+            fetch from a private Unix socket, instead of `reduce_tensor` (see
+            `vmm_fd_buffer`). The buffer is then allocated at the full chunk
+            size up front, as it cannot grow once shared.
 
     """
     capacity = chunk_capacity(buffer_size_bytes)
+    shared: Any = None  # the vmm_fd SharedPackedBuffer behind `buf`
     device = torch.device("cuda", device_index)
     caller_stream = torch.cuda.current_stream(device)
     buf: torch.Tensor | None = None  # at the first byte: none for no bytes
@@ -476,10 +487,13 @@ def packed_ipc_producer(
             yield t.shape, t.dtype
 
     def pack(pieces: list[Piece]) -> None:
-        nonlocal buf, filled
+        nonlocal buf, filled, shared
         end = _bytes_end(pieces)
         with torch.cuda.stream(caller_stream):
             if end:
+                if vmm_fd and buf is None:
+                    shared = _shared_packed_buffer(capacity, device_index)
+                    buf = shared.allocation.tensor()[:capacity]
                 buf = grow_buffer(buf, end, capacity, device, filled)
                 filled = end
             dsts, srcs = _pack_copies(buf, pieces, tensors)
@@ -488,26 +502,38 @@ def packed_ipc_producer(
                 torch._foreach_copy_(dsts, srcs)
                 _record_sources(srcs, buf.device, caller_stream)
 
-    for k, chunk in enumerate(chunks(specs(), buffer_size_bytes, before_pull=pack)):
-        caller_stream.synchronize()  # before the consumer reads
-        # the last chunk ends a tensor, and no item follows
-        last = chunk.pieces[-1].position not in tensors
-        if last and chunk.full:
-            ahead.append(next(items, None))
-            last = ahead[0] is None
-        handle = None
-        if k == 0 and buf is not None:  # only the first chunk grows `buf`
-            handle = {gpu_uuid: reduce_tensor(buf)[1]}
-        yield PackedIpcChunk(
-            names=[name for name, _, _ in started],
-            shapes=[shape for _, shape, _ in started],
-            dtype_names=[dtype for _, _, dtype in started],
-            ipc_handle=handle,
-            chunk_capacity=None if k else capacity,
-            last=last,
-        )
-        filled = 0
-        started.clear()
+    try:
+        for k, chunk in enumerate(chunks(specs(), buffer_size_bytes, before_pull=pack)):
+            caller_stream.synchronize()  # before the consumer reads
+            # the last chunk ends a tensor, and no item follows
+            last = chunk.pieces[-1].position not in tensors
+            if last and chunk.full:
+                ahead.append(next(items, None))
+                last = ahead[0] is None
+            handle = None
+            if k == 0 and buf is not None:  # only the first chunk grows `buf`
+                args = shared.handle() if shared is not None else reduce_tensor(buf)[1]
+                handle = {gpu_uuid: args}
+            yield PackedIpcChunk(
+                names=[name for name, _, _ in started],
+                shapes=[shape for _, shape, _ in started],
+                dtype_names=[dtype for _, _, dtype in started],
+                ipc_handle=handle,
+                chunk_capacity=None if k else capacity,
+                last=last,
+            )
+            filled = 0
+            started.clear()
+    finally:
+        if shared is not None:
+            buf = None
+            shared.close()
+
+
+def _shared_packed_buffer(nbytes: int, device_index: int) -> Any:
+    from vllm.distributed.weight_transfer.vmm_fd_buffer import SharedPackedBuffer
+
+    return SharedPackedBuffer(nbytes, device_index)
 
 
 class PackedIpcConsumer:
@@ -521,6 +547,7 @@ class PackedIpcConsumer:
         self._device_index = device_index
         self._gpu_uuid = gpu_uuid
         self._buf: torch.Tensor | None = None
+        self._allocation: Any = None  # vmm_fd mapping behind self._buf
         self._unpacker: _Unpacker | None = None  # of the transfer in progress
 
     def receive(
@@ -548,11 +575,12 @@ class PackedIpcConsumer:
         """
         if self._unpacker is None:  # the first chunk of a transfer
             assert chunk_capacity is not None
+            self._release_buffer()
             if ipc_handle:
                 args = local_rebuild_args(
                     ipc_handle, self._gpu_uuid, self._device_index
                 )
-                self._buf = rebuild_cuda_tensor(*args)
+                self._buf = self._map_buffer(args)
             else:  # no bytes
                 self._buf = torch.empty(
                     0, dtype=torch.uint8, device=f"cuda:{self._device_index}"
@@ -575,10 +603,29 @@ class PackedIpcConsumer:
             self._unpacker = None
         return out
 
-    def close(self) -> None:
-        """Release the buffer; raises if a transfer did not reach its last
-        chunk."""
+    def _map_buffer(self, args: list) -> torch.Tensor:
+        from vllm.distributed.weight_transfer.vmm_fd_buffer import (
+            import_shared_buffer,
+            is_vmm_fd_handle,
+        )
+
+        if not is_vmm_fd_handle(args):
+            return rebuild_cuda_tensor(*args)
+        # Fetch the fd from the producer and map the buffer; this process
+        # then holds its own reference until the next transfer or close().
+        self._allocation = import_shared_buffer(args, self._device_index)
+        return self._allocation.tensor()
+
+    def _release_buffer(self) -> None:
         self._buf = None
+        if self._allocation is not None:
+            self._allocation.close()
+            self._allocation = None
+
+    def close(self) -> None:
+        """Release the buffer (for `vmm_fd`, this process's reference to it);
+        raises if a transfer did not reach its last chunk."""
+        self._release_buffer()
         if self._unpacker is not None:
             self._unpacker = None
             raise RuntimeError("packed IPC transfer ended before its last chunk")

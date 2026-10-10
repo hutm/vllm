@@ -836,7 +836,7 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
         model_config=SimpleNamespace(enable_return_routed_experts=False),
         vllm_config=SimpleNamespace(kv_transfer_config=None),
         model_runner=runner,
-        _maybe_get_memory_pool_context=lambda tag: nullcontext(),
+        _maybe_get_memory_pool_context=lambda tag, **kwargs: nullcontext(),
     )
     # Warmup commits what every rank can: another can commit two fewer.
     monkeypatch.setattr(gpu_worker, "_min_across_ranks", lambda value: value - 2)

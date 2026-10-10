@@ -549,7 +549,9 @@ def test_runtime_state_survives_sleep():
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(enable_dbo=False),
-            model_config=SimpleNamespace(enable_cumem_allocator=True),
+            model_config=SimpleNamespace(
+                enable_cumem_allocator=True, enable_sleep_mode=False
+            ),
             speculative_config=None,
         ),
         device=torch.device(DEVICE_TYPE, torch.accelerator.current_device_index()),

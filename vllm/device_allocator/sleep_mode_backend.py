@@ -137,14 +137,42 @@ class CuMemBackend(SleepModeBackend):
 
         return get_mem_allocator_instance()
 
+    def offload_tags(self, discardable: Collection[int] = ()) -> tuple[str, ...]:
+        """Tagged allocations copied to host memory by `suspend(discardable)`;
+        every other allocation, and the `discardable` tensors, are discarded."""
+        return ("weights", "runtime", "cudagraph")
+
     def suspend(self, discardable: Collection[int] = ()) -> None:
-        self._get_allocator().sleep(("weights", "runtime", "cudagraph"), discardable)
+        self._get_allocator().sleep(self.offload_tags(discardable), discardable)
 
     def resume(self, tags: list[str] | None = None) -> None:
         self._get_allocator().wake_up(tags)
 
     def discard(self, tags: tuple[str, ...]) -> None:
         self._get_allocator().discard(tags)
+
+
+class CuMemOffloadKVBackend(CuMemBackend):
+    """`cumem` that also keeps the KV cache across level-1 sleep.
+
+    Level 1 offloads the KV cache to host memory next to the weights and
+    restores it on resume, so the engine keeps its prefix cache: requests
+    after wake-up reuse cached prefixes instead of recomputing them. This
+    costs host memory equal to the KV cache. Level 2 discards the KV cache
+    as with `cumem`.
+    """
+
+    def offload_tags(self, discardable: Collection[int] = ()) -> tuple[str, ...]:
+        tags = super().offload_tags(discardable)
+        # Only level 2 discards parameters (and resets the prefix cache), so
+        # KV computed with them is stale; level 1 discards nothing.
+        if not discardable:
+            tags = ("kv_cache", *tags)
+        return tags
+
+    @classmethod
+    def preserves_kv_cache(cls, level: int = 1) -> bool:
+        return level == 1
 
 
 class SleepModeBackendFactory:
@@ -210,4 +238,9 @@ SleepModeBackendFactory.register_backend(
     "cumem",
     "vllm.device_allocator.sleep_mode_backend",
     "CuMemBackend",
+)
+SleepModeBackendFactory.register_backend(
+    "cumem_offload_kv",
+    "vllm.device_allocator.sleep_mode_backend",
+    "CuMemOffloadKVBackend",
 )

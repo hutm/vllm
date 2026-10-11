@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from tests.utils import create_new_process_for_each_test
-from vllm import LLM
+from vllm import LLM, SamplingParams
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -1277,3 +1277,33 @@ def test_probe_forward_leaves_serving_state(fails):
     assert (error is not None and "injected" in error) == fails
     assert not connector.disabled
     assert not worker.iteration_timer.method_calls
+
+
+def _kv_checksum(worker):
+    return [
+        int(kv_cache.view(torch.uint8).to(torch.int64).sum())
+        for kv_cache in worker.model_runner.kv_caches
+    ]
+
+
+@create_new_process_for_each_test("spawn")
+def test_kv_restore_warmup_runs_without_writing_kv_blocks(monkeypatch):
+    """A KV restore standby maps the writer's live KV pool, so its warmup
+    forwards must not write a block."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    llm = LLM(
+        "Qwen/Qwen3-0.6B",
+        enforce_eager=True,
+        max_model_len=4096,
+        kv_cache_memory_bytes=1 * GiB_bytes,
+    )
+    llm.generate(
+        ["The weight cache daemon keeps the KV cache."], SamplingParams(max_tokens=8)
+    )
+    before = llm.collective_rpc(_kv_checksum)
+    assert any(before)  # the request wrote KV
+
+    (num_shapes,) = llm.collective_rpc("kv_restore_warmup", args=([1, 8, 64],))
+
+    assert num_shapes >= 3
+    assert llm.collective_rpc(_kv_checksum) == before

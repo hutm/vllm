@@ -1103,6 +1103,12 @@ class Worker(WorkerBase):
             client = self._kv_restore = KVRestoreClient(loader._resolve_socket_path())
         return client
 
+    def _kv_restore_holds_live_kv(self) -> bool:
+        """Whether the KV cache came back from the daemon (a restart or a
+        standby), so its blocks hold data that must not be overwritten."""
+        client = getattr(self, "_kv_restore", None)
+        return client is not None and client.restored
+
     def kv_restore_probe(self) -> dict | None:
         """The KV pool this GPU's weight cache daemon held when this worker
         started, if KV restore is enabled and it held one."""
@@ -1196,40 +1202,56 @@ class Worker(WorkerBase):
             )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
-        # Warmup and tune the kernels used during model execution before
-        # cuda graph capture.
-        kernel_warmup(self)
-
-        # An extensible KV cache is sized from the peak of these full-batch
-        # steps, so they also run when JIT warmup is off (enforce_eager).
-        if (
-            self.vllm_config.kernel_config.enable_jit_warmup
-            or self.cache_config.enable_extensible_kv_cache
+        # The warmup steps write KV blocks 1..N: here, restored
+        # prefix-cache blocks or the live blocks of a standby's writer.
+        # Redirect them to the null block, as the elastic EP warmup does, so
+        # the kernels still get compiled.
+        holds_live_kv = self._kv_restore_holds_live_kv()
+        if holds_live_kv:
+            from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
+        with (
+            preserve_serving_state(self.model_runner)
+            if holds_live_kv
+            else nullcontext()
         ):
-            # A workspace resize after capture frees what the graphs point at.
-            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
-        if self.cache_config.enable_extensible_kv_cache:
-            kv_cache = self.model_runner.extensible_kv_cache
-            assert kv_cache is not None
-            # The blocks warmup_kernels committed hold garbage and can take
-            # nearly all the memory warmup may commit: release them, so the
-            # sizing steps run beside only the blocks they address.
-            kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            # Null stale ids past each row's last block, which the shrink unmapped:
-            # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).
-            self.model_runner.block_tables.clear_input_block_tables()
-            run_kv_cache_sizing_warmup(
-                self.model_runner, self.execute_model, self.sample_tokens
-            )
-            # Measure before capture, whose persistent allocations would
-            # hide part of the peak from a later peak - current.
-            kv_cache.record_transient_peak()
-            if not self.model_config.enforce_eager:
-                # Warmup's blocks hold garbage and capture addresses only the
-                # null block: release them so the graphs fit (encoder graphs
-                # can take GiBs). extend_kv_cache commits the size measured
-                # after capture.
+            # Warmup and tune the kernels used during model execution before
+            # cuda graph capture.
+            kernel_warmup(self)
+
+            # An extensible KV cache is sized from the peak of these full-batch
+            # steps, so they also run when JIT warmup is off (enforce_eager).
+            if (
+                self.vllm_config.kernel_config.enable_jit_warmup
+                or self.cache_config.enable_extensible_kv_cache
+            ):
+                # A workspace resize after capture frees what the graphs
+                # point at.
+                warmup_kernels(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
+            if self.cache_config.enable_extensible_kv_cache:
+                kv_cache = self.model_runner.extensible_kv_cache
+                assert kv_cache is not None
+                # The blocks warmup_kernels committed hold garbage and can take
+                # nearly all the memory warmup may commit: release them, so the
+                # sizing steps run beside only the blocks they address.
                 kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+                # Null stale ids past each row's last block, which the shrink
+                # unmapped: some kernels load whole KV tiles (e.g. AITER on
+                # gfx950, ROCm/aiter#8033).
+                self.model_runner.block_tables.clear_input_block_tables()
+                run_kv_cache_sizing_warmup(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
+                # Measure before capture, whose persistent allocations would
+                # hide part of the peak from a later peak - current.
+                kv_cache.record_transient_peak()
+                if not self.model_config.enforce_eager:
+                    # Warmup's blocks hold garbage and capture addresses only the
+                    # null block: release them so the graphs fit (encoder graphs
+                    # can take GiBs). extend_kv_cache commits the size measured
+                    # after capture.
+                    kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:

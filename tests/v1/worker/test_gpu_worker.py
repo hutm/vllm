@@ -672,6 +672,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
         _maybe_activate_jit_monitor=lambda: None,
+        _kv_restore_holds_live_kv=lambda: False,
     )
 
     gpu_worker.Worker._compile_or_warm_up_model(worker)

@@ -207,6 +207,27 @@ When the head block (least recently used block) of the free queue is cached, we 
 2. Remove the block ID from the cache block.  
 3. Remove the block hash.
 
+## Following the Block Lifecycle
+
+Code that has to follow the KV blocks (to account for KV memory owned outside
+the engine, to keep an external index of the cached blocks, or to export blocks
+when they are evicted) can subclass `BlockPool` and select it with
+`CacheConfig.block_pool_cls` (a qualified class name). The hook interface is
+experimental. `BlockPool` has these no-op hooks:
+
+| Hook | Called |
+| --- | --- |
+| `on_blocks_allocated(blocks)` | after `get_new_blocks` takes blocks off the free queue, before they are handed out; raising vetoes the allocation and the blocks go back unchanged |
+| `on_blocks_released(blocks)` | when `free_blocks` drops the last reference and the blocks return to the free queue |
+| `on_blocks_cached(blocks, kv_cache_group_id)` | when full blocks are added to the prefix cache |
+| `on_cached_block_evicted(block, block_hashes)` | when a cached block loses its entries because it is reused or evicted |
+| `on_scheduler_paused()` | once a pause or sleep has drained in-flight work, before any memory is freed |
+| `on_step_scheduled(output)` / `on_step_output_processed(output)` | around each scheduler step |
+
+Blocks are cached when they are scheduled, before the forward pass writes them.
+Once `on_step_output_processed` runs for a step, the KV of the blocks that were
+cached before that step was scheduled is complete.
+
 ## Example
 
 In this example, we assume the block size is 4 (each block can cache 4 tokens), and we have 10 blocks in the KV-cache manager in total.

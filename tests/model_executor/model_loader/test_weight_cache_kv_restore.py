@@ -826,3 +826,30 @@ def test_a_client_that_stops_reading_does_not_stall_the_daemon(monkeypatch):
         store._push_locked({"op": "quarantine", "block_ids": list(range(3_000_000))})
     assert time.monotonic() - started < 5
     assert store.directory is not None and _directory(store).push is None
+
+
+@pytest.mark.parametrize("block_size", [16, 64, 128])
+def test_standby_warmup_covers_the_replay_batches_of_any_block_size(block_size):
+    from vllm.preload.kv_restore import (
+        standby_warmup_shapes,
+    )
+
+    counts = [1, 2, 3, 5, 6, 9, 10, 17, 18, 65, 66, 704, 705]
+    shapes = standby_warmup_shapes(
+        counts,
+        block_size=block_size,
+        max_num_seqs=4,
+        max_num_batched_tokens=16384,
+        max_model_len=4096,
+    )
+    plain = sorted(n for n, context in shapes if context == 0)
+    assert set(counts) <= set(plain)  # what the caller asked for runs as given
+    # Every batch a replay can make (up to 4 requests recomputing up to two
+    # blocks each) has a warmed size just above it.
+    for total in range(1, 2 * 4 * block_size + 1):
+        assert min(n for n in plain if n >= total) <= total * 1.15 + 1, total
+    # ... also on top of cached context, which never overruns the model length.
+    with_context = [(n, c) for n, c in shapes if c]
+    assert with_context and all(n + c <= 4096 for n, c in with_context)
+    assert {c for _, c in with_context} <= {block_size, 4 * block_size}
+    assert len(shapes) < 400  # a few seconds of dummy runs, not minutes

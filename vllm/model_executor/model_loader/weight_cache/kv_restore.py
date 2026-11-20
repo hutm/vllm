@@ -182,6 +182,24 @@ class KVRestoreStore:
             self.pool = _Pool(key, fds, size, nbytes, num_blocks, holder=holder)
             return self.pool
 
+    def drop(self, force: bool = False) -> tuple[str, bool]:
+        """Forget the retained pool and prefix directory: `("ok", dropped)`,
+        or `("busy", False)` while an engine holds either, unless `force`.
+
+        Closing the daemon's fds frees the GPU memory once no engine maps it.
+        A forced drop under a live engine leaves that engine its own mapping
+        (freed when it exits) but cuts it off: its later reports are ignored.
+        """
+        with self._lock:
+            held = (self.pool is not None and self.pool.holder is not None) or (
+                self.directory is not None and self.directory.holder is not None
+            )
+            if held and not force:
+                return "busy", False
+            dropped = self.pool is not None or self.directory is not None
+            self._drop_pool_locked()
+            return "ok", dropped
+
     def release(self, holder: object) -> None:
         with self._lock:
             if self.pool is not None and self.pool.holder is holder:
@@ -242,6 +260,9 @@ def handle_kv_request(
         ).start()
     elif cmd == "kv_probe":
         send_msg(conn, {"status": "ok", "pool": store.probe()})
+    elif cmd == "kv_drop":
+        status, dropped = store.drop(bool(request.get("force")))
+        send_msg(conn, {"status": status, "dropped": dropped})
     else:
         return False
     return True
@@ -404,6 +425,19 @@ class KVRestoreClient:
 # --------------------------------------------------------------------------
 # Scheduler side
 # --------------------------------------------------------------------------
+
+
+def drop_kv(socket_path: str, force: bool = False, timeout: float = 10.0) -> dict:
+    """Ask the daemon at `socket_path` to forget its retained KV cache.
+
+    Returns the reply: `{"status": "ok", "dropped": bool}`, or
+    `{"status": "busy"}` while an engine holds the lease (unless `force`).
+    """
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(socket_path)
+        send_msg(sock, {"cmd": "kv_drop", "force": force})
+        return recv_msg(sock)
 
 
 def directory_key(block_pool: BlockPool) -> str:

@@ -79,6 +79,7 @@ import struct
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -152,6 +153,48 @@ def kv_restore_role(vllm_config: "VllmConfig") -> str:
 def kv_restore_wait_s(vllm_config: "VllmConfig") -> float:
     extra = vllm_config.load_config.model_loader_extra_config or {}
     return float(extra.get("kv_restore_wait_s", DEFAULT_STANDBY_WAIT_S))
+
+
+def standby_warmup_shapes(
+    token_counts: Sequence[int],
+    *,
+    block_size: int,
+    max_num_seqs: int,
+    max_num_batched_tokens: int,
+    max_model_len: int,
+) -> list[tuple[int, int]]:
+    """The `(num_tokens, cached_context)` batches a standby runs before it is
+    promoted.
+
+    `token_counts` run as given, with no cached context. The first steps of a
+    promoted engine replay the requests the writer had in flight, which finds
+    most of each context in the inherited prefix cache. Each request then only
+    recomputes what lies past its last full cached block (up to two blocks'
+    worth: the block the writer had not committed and a partial one), batched
+    with up to `max_num_seqs` others, so the batch sizes depend on the block
+    size: `token_counts` tuned for one block size miss them at another (a
+    larger default block size moved them out of reach). These batches run with
+    one block and several blocks of cached context too.
+    """
+    bound = min(max_num_seqs * 2 * block_size, max_num_batched_tokens)
+    totals: set[int] = set(range(1, min(bound, 32) + 1))
+    value = 32.0
+    while value < bound:
+        totals.add(int(value))
+        value *= 1.125
+    for blocks in range(1, 2 * max_num_seqs + 1):
+        totals.update((blocks * block_size - 1, blocks * block_size))
+        totals.add(blocks * block_size + 1)
+    shapes = {(min(max(1, n), max_num_batched_tokens), 0) for n in token_counts}
+    for total in totals:
+        if not 1 <= total <= bound:
+            continue
+        shapes.add((total, 0))
+        for blocks in (1, 4):
+            context = min(blocks * block_size, max_model_len - total)
+            if context > 0:
+                shapes.add((total, context))
+    return sorted(shapes)
 
 
 def _digest(parts: Any) -> str:

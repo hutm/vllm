@@ -76,10 +76,6 @@ def _released(pool):
     return set(pool._quarantine)
 
 
-def _close_session(pool):
-    pool._session.close()
-
-
 def _wait_released(store):
     for _ in range(3000):  # 30 s: generous under a loaded CI host
         if store.pool is None or _pool(store).holder is None:
@@ -272,7 +268,7 @@ def test_restart_imports_the_directory(tmp_path):
     out = _Out()
     a.on_step_scheduled(out)
     a.on_step_output_processed(out)
-    _close_session(a)
+    a.close_kv_restore()
     for _ in range(3000):  # 30 s: generous under a loaded CI host
         if _directory(store).holder is None:
             break
@@ -284,7 +280,7 @@ def test_restart_imports_the_directory(tmp_path):
     assert _block_id(b, b"h1") == 1
     assert _block_id(b, b"h5") == 5
     assert b.blocks[5].block_hash_num_tokens == 20
-    _close_session(b)
+    b.close_kv_restore()
 
 
 class _RecordingStore(KVRestoreStore):
@@ -307,7 +303,7 @@ def test_restart_retracts_directory_entries_it_could_not_import_once(tmp_path):
     out = _Out()
     a.on_step_scheduled(out)
     a.on_step_output_processed(out)
-    _close_session(a)
+    a.close_kv_restore()
     for _ in range(3000):  # 30 s: generous under a loaded CI host
         if _directory(store).holder is None:
             break
@@ -322,7 +318,7 @@ def test_restart_retracts_directory_entries_it_could_not_import_once(tmp_path):
         if any(op["op"] == "evict" for op in store.ops):
             break
         threading.Event().wait(0.01)
-    _close_session(b)
+    b.close_kv_restore()
     assert [op for op in store.ops if op["op"] == "evict"] == [
         {"op": "evict", "block_ids": [5]}
     ]
@@ -659,12 +655,14 @@ def test_promotion_fences_the_old_writer_and_quarantines_what_it_touches(tmp_pat
     assert b._quarantine_deadline is None  # A's session is still open
     assert _block_id(b, b"h5") == 5
 
-    # A's late messages: its commit is ignored; its evict of adopted block 5
+    # A's late reports (sent before it noticed the fence; a live A would stop
+    # at its next step): its commit is ignored; its evict of adopted block 5
     # and its allocation of block 4 quarantine them in B.
-    a._send({"op": "commit", "blocks": [(6, b"h6", 28)]})
-    a._send({"op": "evict", "block_ids": [5]})
-    a._send({"op": "live", "alloc": [4], "free": []})
-    a._flush()
+    late = a._session
+    assert late is not None
+    send_msg(late, {"op": "commit", "blocks": [(6, b"h6", 28)]})
+    send_msg(late, {"op": "evict", "block_ids": [5]})
+    send_msg(late, {"op": "live", "alloc": [4], "free": []})
     _wait(lambda: _directory(store).quarantine >= {2, 3, 4, 5})
     _wait(lambda: _released(b) == {2, 3, 4, 5})
     assert 6 not in _directory(store).entries
@@ -673,7 +671,7 @@ def test_promotion_fences_the_old_writer_and_quarantines_what_it_touches(tmp_pat
     free = b.get_num_free_blocks()
 
     # A exits: the quarantine ends after the grace period.
-    _close_session(a)
+    a.close_kv_restore()
     b._quarantine_grace_s = 0.05
     _wait(lambda: _polled(b)._quarantine_deadline is not None)
     threading.Event().wait(0.1)
@@ -681,7 +679,7 @@ def test_promotion_fences_the_old_writer_and_quarantines_what_it_touches(tmp_pat
     assert not b._quarantine
     b._flush()  # the release is reported with the next step's reports
     _wait(lambda: not _directory(store).quarantine)
-    _close_session(b)
+    b.close_kv_restore()
 
 
 def test_a_block_in_use_is_quarantined_once_freed(tmp_path):
@@ -745,3 +743,86 @@ def test_live_blocks_are_reported_before_the_step_runs():
         "alloc": [blocks[0].block_id],
         "free": [blocks[1].block_id],
     }
+
+
+def test_a_revoked_writer_learns_of_it_and_stops_before_its_next_step(tmp_path):
+    store = KVRestoreStore()
+    path = _directory_server(store, tmp_path)
+    old = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert old.start_kv_restore(path, ["g0"], restored=False) == 0
+    _cache(old, 1, b"h1")
+    out = _Out()
+    old.on_step_scheduled(out)
+    old.on_step_output_processed(out)
+
+    # The old writer's commit is asynchronous: promote once the daemon has it.
+    _wait(lambda: len(_directory(store).entries) == 1)
+    new = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert new.start_kv_restore(path, ["g0"], restored=True, revoke=True) == 1
+
+    # The fence reaches the old writer without it sending anything.
+    _wait(lambda: old._link_error is not None)
+    with pytest.raises(KVRestoreLeaseLost, match="revoked"):
+        old.on_step_scheduled(_Out())
+    with pytest.raises(KVRestoreLeaseLost):
+        old.get_new_blocks(1)  # and nothing else it does goes on
+    # The promoted writer is unaffected and keeps the directory.
+    new.on_step_scheduled(_Out())
+    assert store.directory is not None and _directory(store).holder is not None
+
+
+def test_a_revoked_writer_that_keeps_writing_is_contained(tmp_path):
+    """A writer that ignores the fence (here: raw sends, as a process that
+    never reads its socket would) cannot corrupt the promoted writer: what it
+    reports after the revocation is quarantined or ignored."""
+    store = KVRestoreStore()
+    path = _directory_server(store, tmp_path)
+    old = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert old.start_kv_restore(path, ["g0"], restored=False) == 0
+    _cache(old, 1, b"h1")
+    _cache(old, 2, b"h2")
+    out = _Out()
+    old.on_step_scheduled(out)
+    old.on_step_output_processed(out)
+
+    _wait(lambda: len(_directory(store).entries) == 2)
+    new = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert new.start_kv_restore(path, ["g0"], restored=True, revoke=True) == 2
+    assert new.cached_block_hash_to_block.get_one_block(b"h2") is not None
+
+    late = old._session
+    assert late is not None
+    for block_id in (2, 3, 4, 5):  # evict then rewrite: block 2 is adopted
+        send_msg(late, {"op": "evict", "block_ids": [block_id]})
+        send_msg(late, {"op": "live", "alloc": [block_id], "free": []})
+        send_msg(late, {"op": "commit", "blocks": [(block_id, b"x", 4)]})
+    _wait(lambda: _directory(store).quarantine >= {2, 3, 4, 5})
+    _wait(lambda: set(_polled(new)._quarantine) >= {3, 4, 5})
+    assert new.cached_block_hash_to_block.get_one_block(b"h2") is None
+    assert new.cached_block_hash_to_block.get_one_block(b"x") is None
+    assert {2, 3, 4, 5} <= set(new._quarantine) | new._pending_quarantine
+
+
+def test_a_client_that_stops_reading_does_not_stall_the_daemon(monkeypatch):
+    import vllm.model_executor.model_loader.weight_cache.kv_restore as kv
+
+    monkeypatch.setattr(kv, "DAEMON_SEND_TIMEOUT_S", 0.3)
+    store = KVRestoreStore()
+    engine_end, daemon_end = socket.socketpair()  # the engine never reads
+    first = {
+        "cmd": "kv_directory",
+        "key": "dk",
+        "generations": ["g0"],
+    }
+    send_msg(engine_end, first)
+    threading.Thread(
+        target=serve_kv_session,
+        args=(store, daemon_end, recv_msg(daemon_end)),
+        daemon=True,
+    ).start()
+    assert recv_msg(engine_end)["status"] == "ok"
+    started = time.monotonic()
+    with store._lock:  # what any other session's request does to push
+        store._push_locked({"op": "quarantine", "block_ids": list(range(3_000_000))})
+    assert time.monotonic() - started < 5
+    assert store.directory is not None and _directory(store).push is None

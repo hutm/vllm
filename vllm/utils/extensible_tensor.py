@@ -13,7 +13,10 @@ from typing import Any
 
 import torch
 
-from vllm.utils.vmm_driver import get_vmm_driver
+from vllm.utils.vmm_driver import (
+    MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+    get_vmm_driver,
+)
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -426,3 +429,82 @@ class ExtensibleTensor:
     def free(self) -> None:
         self._buffer.free()
         self._committed = [0] * self.num_segments
+
+
+class ShareableAllocation:
+    """One device allocation mapped into this process, exportable by fd.
+
+    Create one with `create` (exporter) or `import_fd` (importer). Each process
+    holds its own reference: the physical memory is freed once every process
+    that created or imported it has called `close` or exited, so an importer's
+    mapping stays valid after the exporter exits.
+    """
+
+    def __init__(self, handle: int, ptr: int, size: int, device_index: int) -> None:
+        self.handle = handle
+        self.ptr = ptr
+        self.size = size
+        self.device_index = device_index
+
+    @classmethod
+    def create(cls, nbytes: int, device_index: int) -> ShareableAllocation:
+        driver = get_vmm_driver()
+        driver.ensure_context(device_index)
+        size = _round_up(max(nbytes, 1), driver.granularity(device_index))
+        handle = driver.create(
+            size, device_index, MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+        )
+        return cls._map(handle, size, device_index)
+
+    @classmethod
+    def import_fd(cls, fd: int, size: int, device_index: int) -> ShareableAllocation:
+        """Map the `size`-byte allocation another process exported as `fd`.
+        Does not close `fd`."""
+        driver = get_vmm_driver()
+        driver.ensure_context(device_index)
+        return cls._map(driver.import_fd(fd), size, device_index)
+
+    @classmethod
+    def _map(cls, handle: int, size: int, device_index: int) -> ShareableAllocation:
+        driver = get_vmm_driver()
+        try:
+            ptr = driver.reserve(size)
+            try:
+                driver.map(ptr, size, handle)
+                try:
+                    driver.set_access(ptr, size, device_index)
+                except BaseException:
+                    driver.unmap(ptr, size)
+                    raise
+            except BaseException:
+                driver.free_reserved(ptr, size)
+                raise
+        except BaseException:
+            driver.release(handle)
+            raise
+        return cls(handle, ptr, size, device_index)
+
+    def export_fd(self) -> int:
+        """A new POSIX fd for this allocation; the caller closes it."""
+        return get_vmm_driver().export_fd(self.handle)
+
+    def tensor(self, offset: int, nbytes: int) -> torch.Tensor:
+        """A non-owning uint8 view of `[offset, offset + nbytes)`. Keep this
+        allocation open while the view is in use."""
+        if offset < 0 or offset + nbytes > self.size:
+            raise ValueError(
+                f"range [{offset}, {offset + nbytes}) outside the "
+                f"{self.size}-byte allocation"
+            )
+        return uint8_tensor_from_ptr(self.ptr + offset, nbytes, self.device_index)
+
+    def close(self) -> None:
+        if not self.ptr:
+            return
+        torch.accelerator.synchronize(self.device_index)
+        driver = get_vmm_driver()
+        driver.ensure_context(self.device_index)
+        driver.unmap(self.ptr, self.size)
+        driver.free_reserved(self.ptr, self.size)
+        driver.release(self.handle)
+        self.ptr = 0

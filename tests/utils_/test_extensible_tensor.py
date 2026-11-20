@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.utils import create_new_process_for_each_test
-from vllm.utils.extensible_tensor import ExtensibleTensor
+from vllm.utils.extensible_tensor import ExtensibleTensor, ShareableAllocation
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 
 # Each test runs in its own process: touching the driver here would initialize
@@ -275,6 +275,32 @@ def test_only_posix_fd_importers_get_a_posix_fd(posix_fd_importer: bool) -> None
         assert (result == 0) is posix_fd_importer
     finally:
         et.free()
+
+
+@create_new_process_for_each_test("spawn")
+def test_shareable_allocation_is_imported_by_fd() -> None:
+    """An importer maps the exporter's memory and keeps it after the exporter
+    closes its own mapping."""
+    _skip_unless_vmm()
+    import os
+
+    exported = ShareableAllocation.create(4096, 0)
+    exported.tensor(0, 4096).fill_(7)
+    fd = exported.export_fd()
+    try:
+        imported = ShareableAllocation.import_fd(fd, exported.size, 0)
+    finally:
+        os.close(fd)
+    try:
+        assert imported.ptr != exported.ptr
+        exported.tensor(0, 16).fill_(9)
+        exported.close()
+        view = imported.tensor(0, 4096)
+        assert torch.all(view[:16] == 9) and torch.all(view[16:] == 7)
+        with pytest.raises(ValueError, match="outside"):
+            imported.tensor(imported.size, 1)
+    finally:
+        imported.close()
 
 
 class _FailingDriver:

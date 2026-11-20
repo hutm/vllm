@@ -7,15 +7,26 @@ import os
 import socket
 import threading
 
+import pytest
+
 from vllm.preload.ipc_backends.serial_utils import (
     SharedFileDescriptor,
     recv_msg,
     send_msg,
 )
 from vllm.preload.kv_restore import (
+    KVRestoreBlockPool,
     KVRestoreStore,
+    kv_layout_key,
     serve_kv_session,
 )
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import init_none_hash
+
+
+@pytest.fixture(autouse=True)
+def _none_hash():
+    init_none_hash(sha256)
 
 
 def _session(store: KVRestoreStore, first: dict) -> socket.socket:
@@ -59,6 +70,10 @@ def _polled(pool):
 def _released(pool):
     pool._maybe_release_quarantine()
     return set(pool._quarantine)
+
+
+def _close_session(pool):
+    pool._session.close()
 
 
 def _wait_released(store):
@@ -116,6 +131,21 @@ def test_layout_change_drops_the_held_pool():
     b.close()
 
 
+def test_layout_key_covers_the_weights(dist_init):
+    """A restart whose weights differ (e.g. another revision) falls back to
+    disk loading and must not adopt KV written with the old weights."""
+    from tests.v1.core.test_prefix_caching import make_kv_cache_config
+    from vllm.config import ModelConfig, VllmConfig
+
+    config = VllmConfig(model_config=ModelConfig("Qwen/Qwen3-0.6B"))
+    config.cache_config.kv_cache_layout = "LBHNC"
+    kv_cache_config = make_kv_cache_config(16, 8)
+    key = kv_layout_key(kv_cache_config, 1 << 20, config)
+    assert kv_layout_key(kv_cache_config, 1 << 20, config) == key
+    config.model_config.revision = "another-revision"
+    assert kv_layout_key(kv_cache_config, 1 << 20, config) != key
+
+
 def test_directory_survives_only_with_matching_generations():
     store = KVRestoreStore()
     holder = object()
@@ -128,3 +158,87 @@ def test_directory_survives_only_with_matching_generations():
     store.release(_directory(store).holder)
     # A worker re-allocated its KV (new generation): nothing is reusable.
     assert store.open_directory(object(), "dk", ("g1",)) == []
+
+
+class _Out:
+    """Stands in for a SchedulerOutput (only its identity is used)."""
+
+
+def _pool_with_session():
+    pool = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    engine_end, daemon_end = socket.socketpair()
+    pool._session = engine_end
+    daemon_end.settimeout(5)
+    return pool, daemon_end
+
+
+def _cache(pool, block_id, block_hash):
+    block = pool.blocks[block_id]
+    pool._insert_block_hash(block_hash, block, num_tokens=4 * block_id)
+    pool.on_blocks_cached([block], 0)
+
+
+def test_blocks_commit_after_their_step_output_and_evictions_go_first():
+    pool, daemon = _pool_with_session()
+    step1, step2 = _Out(), _Out()
+
+    _cache(pool, 1, b"h1")
+    _cache(pool, 2, b"h2")
+    pool.on_step_scheduled(step1)
+    # Async scheduling: step 2 is scheduled before step 1's output arrives.
+    _cache(pool, 3, b"h3")
+    pool.on_step_scheduled(step2)
+
+    # Block 2 is evicted for reuse: retracted at once, never committed.
+    pool._maybe_evict_cached_block(pool.blocks[2])
+    assert recv_msg(daemon) == {"op": "evict", "block_ids": [2]}
+
+    pool.on_step_output_processed(step1)
+    assert recv_msg(daemon) == {"op": "commit", "blocks": [(1, b"h1", 4)]}
+    pool.on_step_output_processed(step2)
+    assert recv_msg(daemon) == {"op": "commit", "blocks": [(3, b"h3", 12)]}
+
+
+def test_reset_prefix_cache_clears_the_directory():
+    pool, daemon = _pool_with_session()
+    _cache(pool, 1, b"h1")
+    pool.on_step_scheduled(_Out())
+    assert pool.reset_prefix_cache()
+    assert recv_msg(daemon) == {"op": "clear"}
+
+
+def test_restart_imports_the_directory(tmp_path):
+    store = KVRestoreStore()
+    path = str(tmp_path / "d.sock")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen()
+
+    def serve():
+        while True:
+            conn, _ = server.accept()
+            serve_kv_session(store, conn, recv_msg(conn))
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    # Engine A publishes two committed blocks, then dies.
+    a = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert a.start_kv_restore(path, ["g0"], restored=False) == 0
+    _cache(a, 1, b"h1")
+    _cache(a, 5, b"h5")
+    out = _Out()
+    a.on_step_scheduled(out)
+    a.on_step_output_processed(out)
+    _close_session(a)
+    for _ in range(3000):  # 30 s: generous under a loaded CI host
+        if _directory(store).holder is None:
+            break
+        threading.Event().wait(0.01)
+
+    # Engine B re-attached the same pools: it gets the prefix cache back.
+    b = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert b.start_kv_restore(path, ["g0"], restored=True) == 2
+    assert _block_id(b, b"h1") == 1
+    assert _block_id(b, b"h5") == 5
+    assert b.blocks[5].block_hash_num_tokens == 20
+    _close_session(b)

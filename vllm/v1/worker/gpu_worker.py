@@ -6,7 +6,7 @@ import copy
 import gc
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
@@ -76,6 +76,9 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
     unbind_model_loader,
 )
+from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
+    IpcWeightCacheLoader,
+)
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
@@ -86,6 +89,11 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
+from vllm.preload.kv_restore import (
+    KVRestoreClient,
+    kv_layout_key,
+    kv_restore_enabled,
+)
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
@@ -583,8 +591,13 @@ class Worker(WorkerBase):
             if self.cache_config.enable_extensible_kv_cache:
                 # Read as the final sizing reads the free memory it compares.
                 self.init_free_memory = current_platform.free_device_memory(self.device)
+            # KV memory a previous engine left with the weight cache daemon is
+            # either re-attached as this engine's KV cache or freed before the
+            # engine allocates its own.
             self.requested_memory = request_memory(
-                init_snapshot, self.cache_config, external_weight_memory
+                self._kv_restore_snapshot(init_snapshot),
+                self.cache_config,
+                external_weight_memory,
             )
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
@@ -1020,6 +1033,12 @@ class Worker(WorkerBase):
                 kv_cache.warmup_committable_blocks = _min_across_ranks(
                     kv_cache.committable_blocks()
                 )
+            elif kv_restore_enabled(self.vllm_config):
+                self.model_runner.initialize_kv_cache(
+                    kv_cache_config,
+                    kv_cache_allocation_context=allocation_context,
+                    kv_cache_allocate=self._kv_restore_allocate(kv_cache_config),
+                )
             else:
                 self.model_runner.initialize_kv_cache(
                     kv_cache_config, kv_cache_allocation_context=allocation_context
@@ -1057,7 +1076,7 @@ class Worker(WorkerBase):
             snapshot = copy.copy(snapshot)
             snapshot.free_memory += fallback_bytes
         return request_memory(
-            snapshot,
+            self._kv_restore_snapshot(snapshot),
             self.cache_config,
             self._external_weight_charges.current_bytes,
         )
@@ -1070,6 +1089,54 @@ class Worker(WorkerBase):
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+
+    def _kv_restore_client(self) -> KVRestoreClient:
+        client = getattr(self, "_kv_restore", None)
+        if client is None:
+            loader = IpcWeightCacheLoader(self.load_config)
+            client = self._kv_restore = KVRestoreClient(loader._resolve_socket_path())
+        return client
+
+    def kv_restore_probe(self) -> dict | None:
+        """The KV pool this GPU's weight cache daemon held when this worker
+        started, if KV restore is enabled and it held one."""
+        if not kv_restore_enabled(self.vllm_config):
+            return None
+        if not hasattr(self, "_kv_restore_pool"):
+            self._kv_restore_pool = self._kv_restore_client().probe()
+        return self._kv_restore_pool
+
+    def _kv_restore_snapshot(self, snapshot: MemorySnapshot) -> MemorySnapshot:
+        """`snapshot` with the KV memory the daemon holds for this worker to
+        re-attach counted as free: it is in use at startup but becomes this
+        engine's (or is freed before the engine allocates its own)."""
+        pool = self.kv_restore_probe()
+        if pool and not pool["busy"]:
+            snapshot = copy.copy(snapshot)
+            snapshot.free_memory += pool["size"]
+        return snapshot
+
+    def kv_restore_status(self) -> dict | None:
+        client = getattr(self, "_kv_restore", None)
+        return None if client is None else client.status()
+
+    def _kv_restore_allocate(
+        self, kv_cache_config: KVCacheConfig
+    ) -> Callable[[int], torch.Tensor]:
+        """The KV cache's backing allocation (see `allocate_kv_cache`): the
+        pool the daemon holds, or a zeroed buffer if it cannot provide one."""
+        if self.vllm_config.model_config.enable_sleep_mode:
+            raise ValueError("KV restore cannot be combined with sleep mode")
+        client = self._kv_restore_client()
+
+        def allocate(nbytes: int) -> torch.Tensor:
+            key = kv_layout_key(kv_cache_config, nbytes, self.vllm_config)
+            buf = client.attach(key, nbytes, kv_cache_config.num_blocks, self.device)
+            if buf is None:
+                buf = torch.zeros(nbytes, dtype=torch.int8, device=self.device)
+            return buf
+
+        return allocate
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:

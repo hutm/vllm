@@ -242,3 +242,30 @@ def test_restart_imports_the_directory(tmp_path):
     assert _block_id(b, b"h5") == 5
     assert b.blocks[5].block_hash_num_tokens == 20
     _close_session(b)
+
+
+@pytest.mark.parametrize("requested", [None, False, True])
+@pytest.mark.parametrize("kv_restore", [False, True])
+def test_kv_restore_keeps_the_kv_cache_fixed_size(requested, kv_restore):
+    """The extensible KV cache (on by default) is grown from memory measured
+    after warmup and cannot be one daemon-held allocation, so KV restore turns
+    it off, and refuses an explicit request for it."""
+    from vllm.config import CacheConfig, LoadConfig, ModelConfig, VllmConfig
+
+    kwargs = dict(
+        model_config=ModelConfig("facebook/opt-125m"),
+        load_config=LoadConfig(
+            load_format="ipc_cache",
+            model_loader_extra_config={"kv_restore": kv_restore},
+        ),
+        cache_config=CacheConfig(enable_extensible_kv_cache=requested),
+    )
+    if kv_restore and requested:
+        with pytest.raises(ValueError, match="KV restore"):
+            VllmConfig(**kwargs)
+        return
+    config = VllmConfig(**kwargs)
+    if kv_restore:
+        assert config.cache_config.enable_extensible_kv_cache is False
+    elif requested is not None:
+        assert config.cache_config.enable_extensible_kv_cache is requested

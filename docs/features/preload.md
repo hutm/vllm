@@ -20,6 +20,9 @@ Key benefits:
 - **Safe fallback**: if the daemon is unavailable or its cached weights don't
   match the engine's configuration, the engine falls back to loading from
   disk.
+- **KV cache restore** (optional): the daemon can also keep the KV cache and
+  prefix cache of a crashed or restarted engine, see
+  [KV Cache Restore](kv_restore.md).
 
 !!! note
     Weight preloading supports tensor, pipeline, expert and data parallelism
@@ -510,6 +513,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 | `fallback` | `true` | Fall back to disk loading when the daemon is unavailable or the fingerprints mismatch. |
 | `connect_timeout_s` | `5.0` | Socket connect timeout in seconds. |
 | `state_timeout_s` | `300.0` | Timeout for the weight-transfer request in seconds. |
+| `kv_restore` | `false` | Keep the KV cache and prefix cache in the daemon across engine restarts, see [KV Cache Restore](kv_restore.md). |
 
 The daemon's `--weight-cache-socket-dir` and the loader's `socket_dir` /
 `socket_path` must agree when the default per-user directory is not used.

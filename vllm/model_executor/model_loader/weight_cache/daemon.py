@@ -121,6 +121,10 @@ from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils imp
     recv_msg,
     send_msg,
 )
+from vllm.model_executor.model_loader.weight_cache.kv_restore import (
+    KVRestoreStore,
+    handle_kv_request,
+)
 from vllm.model_executor.model_loader.weight_cache.protocol import (
     WeightCacheKey,
     WeightCacheState,
@@ -172,6 +176,10 @@ logger = init_logger("vllm.model_executor.model_loader.weight_cache.daemon")
 class WeightCacheDaemon:
     """Per-GPU process that loads one shard and serves its shared storage handles."""
 
+    # Engines' KV memory (as fds) and prefix directory for KV restore; set in
+    # `__init__`. Without it the daemon serves no KV restore requests.
+    kv_store: KVRestoreStore | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -193,6 +201,7 @@ class WeightCacheDaemon:
 
         self.backend_name = weight_cache_backend
         self.backend = IPC_BACKENDS[weight_cache_backend]()
+        self.kv_store = KVRestoreStore()
         parallel_config = vllm_config.parallel_config
         if parallel_config.enable_eplb:
             raise ValueError("The weight cache daemon does not support EPLB.")
@@ -530,6 +539,10 @@ class WeightCacheDaemon:
     def _handle_connection(self, conn: socket.socket) -> None:
         request = recv_msg(conn)
         cmd = request.get("cmd")
+        if self.kv_store is not None and handle_kv_request(
+            self.kv_store, conn, request
+        ):
+            return
         if cmd == "get_state":
             self._handle_get_state(conn, request)
         elif cmd == "get_memory":

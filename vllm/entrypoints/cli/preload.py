@@ -169,6 +169,45 @@ def _validate_seed_args(
             )
 
 
+def _kv_drop(socket_dir: str | None, force: bool) -> int:
+    """Free the KV cache retained by every running daemon; the exit code is 0
+    when all were dropped (or held nothing), 1 if any engine still held one,
+    and 2 if no daemon was reachable."""
+    import glob
+    import os
+
+    from vllm.preload.kv_restore import drop_kv
+    from vllm.preload.protocol import (
+        SOCKET_NAME_TEMPLATE,
+        get_socket_dir,
+    )
+
+    pattern = SOCKET_NAME_TEMPLATE.format(gpu_uuid="*", role="")
+    # The draft group's daemons (`*_draft.sock`) hold no KV cache.
+    paths = sorted(
+        path
+        for path in glob.glob(os.path.join(get_socket_dir(socket_dir), pattern))
+        if not path.endswith("_draft.sock")
+    )
+    reached = busy = False
+    for path in paths:
+        try:
+            reply = drop_kv(path, force)
+        except OSError as e:
+            print(f"{path}: unreachable ({e})", file=sys.stderr)
+            continue
+        reached = True
+        if reply["status"] == "ok":
+            print(f"{path}: {'dropped' if reply['dropped'] else 'nothing retained'}")
+        else:
+            busy = True
+            print(f"{path}: busy, an engine is attached (--force drops it anyway)")
+    if not reached:
+        print("No reachable weight cache daemon found.", file=sys.stderr)
+        return 2
+    return 1 if busy else 0
+
+
 class PreloadSubcommand(CLISubcommand):
     """The `preload` subcommand for the vLLM CLI."""
 
@@ -192,6 +231,20 @@ class PreloadSubcommand(CLISubcommand):
             type=str,
             default=None,
             help="Directory for the daemon Unix sockets (default: tempdir).",
+        )
+        parser.add_argument(
+            "--kv-drop",
+            action="store_true",
+            help="Do not start daemons: tell the running daemons (found in "
+            "--weight-cache-socket-dir) to free the KV cache they retain for "
+            "KV restore. Refused for a GPU whose engine is still attached "
+            "unless --force is given.",
+        )
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help="With --kv-drop, also drop the KV cache of a GPU whose "
+            "engine is still attached.",
         )
         parser.add_argument(
             "--weight-cache-master-port",
@@ -283,6 +336,10 @@ class PreloadSubcommand(CLISubcommand):
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
+        if args.force and not args.kv_drop:
+            raise ValueError("--force only applies to --kv-drop")
+        if args.kv_drop:
+            sys.exit(_kv_drop(args.weight_cache_socket_dir, args.force))
         # Imported here so `vllm --help` and friends stay free of torch.
         from vllm.preload.daemon import (
             _run_daemon,

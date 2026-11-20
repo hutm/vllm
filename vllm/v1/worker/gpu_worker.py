@@ -95,6 +95,7 @@ from vllm.preload.kv_restore import (
     kv_restore_enabled,
     kv_restore_role,
     kv_restore_wait_s,
+    standby_warmup_shapes,
 )
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
@@ -1160,12 +1161,17 @@ class Worker(WorkerBase):
         touching the KV cache, so a standby that maps the writer's pool is
         warm when promoted. Dummy runs pad every slot mapping, so they never
         write a KV block. Returns the number of sizes run."""
-        max_tokens = self.scheduler_config.max_num_batched_tokens
-        sizes = sorted({min(max(1, n), max_tokens) for n in token_counts})
-        for num_tokens in sizes:
-            self.model_runner._dummy_run(num_tokens)
+        shapes = standby_warmup_shapes(
+            token_counts,
+            block_size=self.cache_config.block_size,
+            max_num_seqs=self.scheduler_config.max_num_seqs,
+            max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,
+            max_model_len=self.model_config.max_model_len,
+        )
+        for num_tokens, context_len in shapes:
+            self.model_runner._dummy_run(num_tokens, context_len=context_len)
         torch.accelerator.synchronize()
-        return len(sizes)
+        return len(shapes)
 
     def _kv_restore_allocate(
         self, kv_cache_config: KVCacheConfig

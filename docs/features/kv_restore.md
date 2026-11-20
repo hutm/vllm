@@ -84,7 +84,7 @@ value for every engine.
 | The weights or KV layout differ from the daemon's | The daemon drops its old cache; the engine starts with an empty KV cache |
 | The engine is killed while decoding | The next engine restores the committed blocks only |
 | The daemon stops while the engine runs | The engine keeps serving, and there is nothing to restore after it exits |
-| The daemon stops reading the engine's reports or closes its session while it runs | The engine stops with `KVRestoreLeaseLost` before its next step, rather than rewrite blocks the daemon still lists |
+| The daemon stops reading the engine's reports, closes its session or revokes it (a standby was promoted) | The engine stops with `KVRestoreLeaseLost` before its next step, rather than rewrite blocks the daemon still lists |
 | A request reaches a standby that is not promoted | The standby rejects it |
 | No writer's KV cache appears within `kv_restore_wait_s` | The standby fails to start |
 
@@ -124,6 +124,9 @@ calls on the engine core):
 - `kv_restore_release_quarantine()` ends the quarantine of the blocks the old
   writer might still write, once the orchestrator knows that its GPU work has
   stopped.
+
+A revoked writer is fenced: the daemon closes its session, and the writer stops
+with `KVRestoreLeaseLost` before its next step instead of writing on.
 
 When a standby is promoted, the blocks the old writer had allocated but not
 committed, and the blocks it still evicts or allocates after the revocation, are

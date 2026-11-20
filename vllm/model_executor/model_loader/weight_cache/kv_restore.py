@@ -38,12 +38,42 @@ revokes the writer at once (it may be frozen rather than dead): the standby
 adopts the committed directory, and blocks the revoked writer may still write
 (allocated but uncommitted, or touched after revocation) are quarantined
 until its session closes plus a grace period.
+
+Fencing a revoked writer. When the daemon revokes a writer it closes the write
+side of that writer's directory session, so a live writer sees end-of-file
+within one scheduler step and fails closed (see above) before it dispatches
+another step. What the revoked writer can still do to the pool, and why the
+promoted writer is safe:
+
+- It writes only blocks its scheduler allocated, and every allocation is
+  reported (`live`) before the step that uses it is dispatched. The daemon
+  therefore knows which blocks the old writer may be writing at the moment of
+  revocation; those it had not committed are quarantined by the promoted
+  writer from the start. Committed blocks are full and are not rewritten until
+  they are evicted, and an eviction is reported before the rewriting step is
+  dispatched.
+- Steps already dispatched at revocation may still run (up to the async
+  scheduling depth). They write only blocks reported `live` before their
+  dispatch, or blocks whose eviction or allocation was reported before it.
+  Reports that reach the daemon after the revocation are still read: an
+  eviction or allocation withdraws the block from the directory and
+  quarantines it in the promoted writer (also if it is already adopted);
+  commits are ignored.
+- After it learns of the revocation (a live writer: within one step; a frozen
+  one: when it next runs) it dispatches nothing, so it makes no new
+  allocations and no new evictions.
+- The quarantine ends once the revoked session has closed plus a grace
+  period. Because a fenced writer exits at its next step, the grace only has
+  to cover in-flight GPU work of a process that is dead or stopped. It does
+  not cover a frozen writer whose in-flight GPU work resumes later than that:
+  the orchestrator has to kill the old processes, which is its process-death
+  grace.
 """
 
+import collections
 import contextlib
 import hashlib
 import os
-import select
 import socket
 import struct
 import threading
@@ -82,6 +112,8 @@ KV_RESTORE_BLOCK_POOL = (
 # Bound on one send to the daemon; a daemon that does not read for this long
 # has stopped serving the lease.
 DEFAULT_SEND_TIMEOUT_S = 10.0
+# The same bound for the daemon's pushes to an engine.
+DAEMON_SEND_TIMEOUT_S = 10.0
 
 
 class KVRestoreLeaseLost(RuntimeError):
@@ -202,6 +234,9 @@ class _Directory:
     # A writer revoked by promotion whose session is still open: it may still
     # be running, so what it touches is quarantined, not trusted.
     fenced: object | None = None
+    # Tells the holder's engine that it is revoked (closes its session's write
+    # side); never blocks.
+    fence: Any = None
     # Blocks of a revoked writer the holder must keep out of reuse.
     quarantine: set[int] = field(default_factory=set)
 
@@ -313,6 +348,7 @@ class KVRestoreStore:
             if d is not None and d.holder is holder:
                 d.holder = None
                 d.push = None
+                d.fence = None
             if d is not None and d.fenced is holder:
                 # The revoked writer is gone: its quarantine can end after
                 # the holder's grace period.
@@ -327,6 +363,7 @@ class KVRestoreStore:
         generations: tuple[str, ...],
         revoke: bool = False,
         push: Any = None,
+        fence: Any = None,
     ) -> dict | None:
         """Hand the directory to a new holder, or None if another scheduler
         holds it and `revoke` is False.
@@ -347,10 +384,13 @@ class KVRestoreStore:
                 d = self.directory = _Directory(key, generations)
             if d.holder is not None:
                 d.fenced = d.holder
+                if d.fence is not None:
+                    d.fence()
             d.quarantine |= d.live - d.entries.keys()
             d.live = set()
             d.holder = holder
             d.push = push
+            d.fence = fence
             return {
                 "entries": [(bid, h, n) for bid, (h, n) in d.entries.items()],
                 "quarantine": sorted(d.quarantine),
@@ -489,10 +529,16 @@ def serve_kv_session(store: KVRestoreStore, conn: socket.socket, first: dict) ->
                 pass
         elif first["cmd"] == "kv_directory":
             send_lock = threading.Lock()
+            # A client that stops reading must not stall the daemon's store.
+            set_send_timeout(conn, DAEMON_SEND_TIMEOUT_S)
 
             def push(msg: dict) -> None:
                 with send_lock:
                     send_msg(conn, msg)
+
+            def fence() -> None:
+                with contextlib.suppress(OSError):
+                    conn.shutdown(socket.SHUT_WR)
 
             # Holding send_lock: no push can overtake the reply.
             with send_lock:
@@ -502,6 +548,7 @@ def serve_kv_session(store: KVRestoreStore, conn: socket.socket, first: dict) ->
                     tuple(first["generations"]),
                     revoke=bool(first.get("revoke")),
                     push=push,
+                    fence=fence,
                 )
                 if opened is None:
                     send_msg(conn, {"status": "busy"})
@@ -773,7 +820,10 @@ class KVRestoreBlockPool(BlockPool):
         self._pending_quarantine: set[int] = set()
         self._quarantine_grace_s = 2.0
         self._quarantine_deadline: float | None = None
-        self._next_poll = 0.0
+        # What the daemon pushed, read by a thread so the scheduler never waits
+        # on the socket; `_link_error` is set when the session ends.
+        self._inbox: collections.deque[dict] = collections.deque()
+        self._link_error: str | None = None
 
     def start_kv_restore(
         self,
@@ -812,6 +862,9 @@ class KVRestoreBlockPool(BlockPool):
         sock.settimeout(None)
         set_send_timeout(sock, self.send_timeout_s)
         self._session = sock
+        threading.Thread(
+            target=self._receive, args=(sock,), name="kv-restore-session", daemon=True
+        ).start()
         if not restored:
             return 0
         self._quarantine_grace_s = quarantine_grace_s
@@ -882,23 +935,31 @@ class KVRestoreBlockPool(BlockPool):
         logger.info("KV restore: released %d quarantined blocks", len(blocks))
         return len(blocks)
 
+    def _receive(self, sock: socket.socket) -> None:
+        """Read the daemon's pushes until the session ends."""
+        try:
+            while True:
+                self._inbox.append(recv_msg(sock))
+        except (OSError, EOFError) as e:
+            if self._session is sock:  # not closed by this engine
+                self._link_error = (
+                    "the daemon closed the session (this writer was revoked by a "
+                    f"promoted standby, or the daemon dropped it): {e!r}"
+                )
+
     def _poll_daemon(self) -> None:
         """Apply what the daemon pushed: blocks a revoked writer touched
-        after promotion, and its disconnect (which starts the grace)."""
-        now = time.monotonic()
-        if self._session is None or now < self._next_poll:
-            return
-        self._next_poll = now + 0.005
-        try:
-            while select.select([self._session], [], [], 0)[0]:
-                msg = recv_msg(self._session)
-                if msg.get("op") == "quarantine":
-                    self._quarantine_ids(msg["block_ids"])
-                elif msg.get("op") == "fenced_closed":
-                    self._quarantine_deadline = now + self._quarantine_grace_s
-        except (OSError, EOFError) as e:
-            logger.warning("KV restore: lost the directory session (%s)", e)
-            self._session = None
+        after promotion, and its disconnect (which starts the grace). A session
+        that ended is a lost lease."""
+        self._check_lease()
+        while self._inbox:
+            msg = self._inbox.popleft()
+            if msg.get("op") == "quarantine":
+                self._quarantine_ids(msg["block_ids"])
+            elif msg.get("op") == "fenced_closed":
+                self._quarantine_deadline = time.monotonic() + self._quarantine_grace_s
+        if self._link_error is not None and self._session is not None:
+            self._lease_lost(self._link_error)
 
     def _maybe_release_quarantine(self) -> None:
         self._poll_daemon()
@@ -965,6 +1026,17 @@ class KVRestoreBlockPool(BlockPool):
         except OSError as e:
             self._lease_lost(f"sending to the daemon failed: {e!r}")
 
+    def close_kv_restore(self) -> None:
+        """Give up the directory session (and with it the writer lease)."""
+        session, self._session = self._session, None
+        self._outbox.clear()
+        if session is None:
+            return
+        # shutdown wakes the thread reading the session and tells the daemon.
+        with contextlib.suppress(OSError):
+            session.shutdown(socket.SHUT_RDWR)
+        session.close()
+
     def _check_lease(self) -> None:
         if self._lost is not None:
             raise self._lost
@@ -973,11 +1045,7 @@ class KVRestoreBlockPool(BlockPool):
         """The session is gone. If the daemon is alive, stop (raise): it holds
         a directory this engine can no longer keep true. If the daemon is gone
         nobody can import the pool, so keep serving without restore."""
-        session, self._session = self._session, None
-        self._outbox.clear()
-        if session is not None:
-            with contextlib.suppress(OSError):
-                session.close()
+        self.close_kv_restore()
         if not self._daemon_reachable():
             logger.warning(
                 "KV restore: the daemon is gone (%s); serving without restore", reason
@@ -1016,6 +1084,7 @@ class KVRestoreBlockPool(BlockPool):
 
     def on_step_scheduled(self, scheduler_output: "SchedulerOutput") -> None:
         self._check_lease()
+        self._poll_daemon()
         if self._session is None:
             return
         if self._live_changes:

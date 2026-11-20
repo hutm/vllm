@@ -153,6 +153,7 @@ class _Pool:
     num_blocks: int
     generation: str = field(default_factory=lambda: uuid.uuid4().hex)
     holder: object | None = None
+    standbys: set = field(default_factory=set)
 
 
 @dataclass
@@ -161,7 +162,16 @@ class _Directory:
     generations: tuple[str, ...]
     # block_id -> (block hash, num tokens covered)
     entries: dict[int, tuple[bytes, int | None]] = field(default_factory=dict)
+    # Blocks the writer has allocated and not freed: they may still be written.
+    live: set[int] = field(default_factory=set)
     holder: object | None = None
+    # Sends a message to the holder's engine (on its directory session).
+    push: Any = None
+    # A writer revoked by promotion whose session is still open: it may still
+    # be running, so what it touches is quarantined, not trusted.
+    fenced: object | None = None
+    # Blocks of a revoked writer the holder must keep out of reuse.
+    quarantine: set[int] = field(default_factory=set)
 
 
 class KVRestoreStore:
@@ -169,14 +179,16 @@ class KVRestoreStore:
     fds) and one prefix directory (kept by the daemon of worker 0)."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self.pool: _Pool | None = None
         self.directory: _Directory | None = None
 
     # -- requests ---------------------------------------------------------
 
-    def probe(self) -> dict | None:
+    def probe(self, wait_s: float = 0.0) -> dict | None:
+        """The held pool, waiting up to `wait_s` for one to be deposited."""
         with self._lock:
+            self._lock.wait_for(lambda: self.pool is not None, timeout=wait_s)
             pool = self.pool
             if pool is None:
                 return None
@@ -187,9 +199,23 @@ class KVRestoreStore:
                 "busy": pool.holder is not None,
             }
 
-    def attach(self, holder: object, key: str) -> tuple[str, _Pool | None]:
-        """`("restore", pool)`, `("fresh", None)` or `("busy", None)`."""
+    def attach(
+        self, holder: object, key: str, role: str = "writer", wait_s: float = 0.0
+    ) -> tuple[str, _Pool | None]:
+        """For a writer: `("restore", pool)`, `("fresh", None)` or
+        `("busy", None)`. For a standby: `("standby", pool)` once a pool
+        with this key is held (waiting up to `wait_s` for its deposit),
+        `("mismatch", None)` or `("timeout", None)`."""
         with self._lock:
+            if role == "standby":
+                self._lock.wait_for(lambda: self.pool is not None, timeout=wait_s)
+                pool = self.pool
+                if pool is None:
+                    return "timeout", None
+                if pool.key != key:
+                    return "mismatch", None
+                pool.standbys.add(holder)
+                return "standby", pool
             pool = self.pool
             if pool is not None and pool.holder is not None:
                 return "busy", None
@@ -198,6 +224,19 @@ class KVRestoreStore:
                 return "restore", pool
             self._drop_pool_locked()
             return "fresh", None
+
+    def promote(self, holder: object) -> _Pool | None:
+        """Make a standby the pool's writer now. A previous writer still
+        connected is revoked, not waited for: the orchestrator has decided it
+        is gone (it may be frozen, e.g. stuck in a collective with a dead
+        rank), and the directory quarantines whatever it may still touch."""
+        with self._lock:
+            pool = self.pool
+            if pool is None or holder not in pool.standbys:
+                return None
+            pool.standbys.discard(holder)
+            pool.holder = holder
+            return pool
 
     def deposit(
         self,
@@ -211,6 +250,7 @@ class KVRestoreStore:
         with self._lock:
             self._drop_pool_locked()
             self.pool = _Pool(key, fds, size, nbytes, num_blocks, holder=holder)
+            self._lock.notify_all()
             return self.pool
 
     def drop(self, force: bool = False) -> tuple[str, bool]:
@@ -233,38 +273,108 @@ class KVRestoreStore:
 
     def release(self, holder: object) -> None:
         with self._lock:
-            if self.pool is not None and self.pool.holder is holder:
-                self.pool.holder = None
-            if self.directory is not None and self.directory.holder is holder:
-                self.directory.holder = None
+            if self.pool is not None:
+                if self.pool.holder is holder:
+                    self.pool.holder = None
+                self.pool.standbys.discard(holder)
+            d = self.directory
+            if d is not None and d.holder is holder:
+                d.holder = None
+                d.push = None
+            if d is not None and d.fenced is holder:
+                # The revoked writer is gone: its quarantine can end after
+                # the holder's grace period.
+                d.fenced = None
+                self._push_locked({"op": "fenced_closed"})
+            self._lock.notify_all()
 
     def open_directory(
-        self, holder: object, key: str, generations: tuple[str, ...]
-    ) -> list[tuple[int, bytes, int | None]] | None:
-        """Entries to import, or None if another scheduler holds it."""
+        self,
+        holder: object,
+        key: str,
+        generations: tuple[str, ...],
+        revoke: bool = False,
+        push: Any = None,
+    ) -> dict | None:
+        """Hand the directory to a new holder, or None if another scheduler
+        holds it and `revoke` is False.
+
+        With `revoke` (a promoted standby) a holder still connected is
+        revoked and fenced. Returns `entries` (committed blocks to adopt),
+        `quarantine` (blocks the previous writer had allocated but not
+        committed, plus any still quarantined: it may still write them) and
+        `fenced_open` (whether a revoked writer is still connected; its
+        quarantine then lasts until it disconnects)."""
         with self._lock:
             d = self.directory
-            if d is not None and d.holder is not None:
+            if d is not None and d.holder is not None and not revoke:
                 return None
             if d is None or d.key != key or d.generations != generations:
+                if d is not None and d.holder is not None:
+                    return None  # another pool's writer: nothing to take over
                 d = self.directory = _Directory(key, generations)
+            if d.holder is not None:
+                d.fenced = d.holder
+            d.quarantine |= d.live - d.entries.keys()
+            d.live = set()
             d.holder = holder
-            return [(bid, h, n) for bid, (h, n) in d.entries.items()]
+            d.push = push
+            return {
+                "entries": [(bid, h, n) for bid, (h, n) in d.entries.items()],
+                "quarantine": sorted(d.quarantine),
+                "fenced_open": d.fenced is not None,
+            }
 
     def apply(self, holder: object, msg: dict) -> None:
         with self._lock:
             d = self.directory
-            if d is None or d.holder is not holder:
+            if d is None:
                 return
             op = msg.get("op")
+            if holder is d.fenced:
+                self._apply_fenced_locked(d, op, msg)
+                return
+            if holder is not d.holder:
+                return
             if op == "commit":
                 for block_id, block_hash, num_tokens in msg["blocks"]:
                     d.entries[block_id] = (block_hash, num_tokens)
             elif op == "evict":
                 for block_id in msg["block_ids"]:
                     d.entries.pop(block_id, None)
+            elif op == "live":
+                freed = set(msg["free"])
+                d.live -= freed
+                d.quarantine -= freed  # released by the holder
+                d.live.update(msg["alloc"])
             elif op == "clear":
                 d.entries.clear()
+
+    def _apply_fenced_locked(self, d: _Directory, op: str | None, msg: dict) -> None:
+        """A revoked writer's late messages: an evict means it may rewrite
+        the block and an allocation that it may write it, so both quarantine
+        the block (and withdraw it from the directory); commits are not
+        trusted."""
+        if op == "evict":
+            blocks = set(msg["block_ids"])
+        elif op == "live":
+            blocks = set(msg["alloc"])
+        else:
+            return
+        for block_id in blocks:
+            d.entries.pop(block_id, None)
+        new = blocks - d.quarantine
+        if new:
+            d.quarantine |= new
+            self._push_locked({"op": "quarantine", "block_ids": sorted(new)})
+
+    def _push_locked(self, msg: dict) -> None:
+        d = self.directory
+        if d is not None and d.push is not None:
+            try:
+                d.push(msg)
+            except OSError:
+                d.push = None
 
     def _drop_pool_locked(self) -> None:
         if self.pool is not None:
@@ -280,17 +390,16 @@ def handle_kv_request(
     """Serve one `kv_*` request of the weight cache daemon; False if `request`
     is not one."""
     cmd = request.get("cmd")
-    if cmd in ("kv_attach", "kv_directory"):
-        # A persistent session: the open connection is the lease, so it runs
-        # on its own thread with its own copy of the socket.
+    if cmd in ("kv_attach", "kv_directory", "kv_probe"):
+        # A persistent session (the open connection is the lease) or a probe
+        # that may wait for the writer's pool runs on its own thread with its
+        # own copy of the socket.
         threading.Thread(
             target=serve_kv_session,
             args=(store, conn.dup(), request),
             name=f"vllm-kv-session-{cmd}",
             daemon=True,
         ).start()
-    elif cmd == "kv_probe":
-        send_msg(conn, {"status": "ok", "pool": store.probe()})
     elif cmd == "kv_drop":
         status, dropped = store.drop(bool(request.get("force")))
         send_msg(conn, {"status": status, "dropped": dropped})
@@ -300,11 +409,17 @@ def handle_kv_request(
 
 
 def serve_kv_session(store: KVRestoreStore, conn: socket.socket, first: dict) -> None:
-    """Run one persistent KV session (`kv_attach` or `kv_directory`) on
-    its own thread; the open connection is the lease."""
+    """Run one KV request on its own thread: `kv_probe` (may wait for a
+    pool), or a persistent `kv_attach` / `kv_directory` session whose open
+    connection is the lease."""
     holder = object()
     try:
-        if first["cmd"] == "kv_attach":
+        if first["cmd"] == "kv_probe":
+            probed = store.probe(float(first.get("wait_s", 0.0)))
+            send_msg(conn, {"status": "ok", "pool": probed})
+        elif first["cmd"] == "kv_attach" and first.get("role") == "standby":
+            _serve_standby(store, conn, first, holder)
+        elif first["cmd"] == "kv_attach":
             status, pool = store.attach(holder, first["key"])
             if status == "restore":
                 assert pool is not None
@@ -341,13 +456,25 @@ def serve_kv_session(store: KVRestoreStore, conn: socket.socket, first: dict) ->
             while conn.recv(4096):
                 pass
         elif first["cmd"] == "kv_directory":
-            entries = store.open_directory(
-                holder, first["key"], tuple(first["generations"])
-            )
-            if entries is None:
-                send_msg(conn, {"status": "busy"})
-                return
-            send_msg(conn, {"status": "ok", "entries": entries})
+            send_lock = threading.Lock()
+
+            def push(msg: dict) -> None:
+                with send_lock:
+                    send_msg(conn, msg)
+
+            # Holding send_lock: no push can overtake the reply.
+            with send_lock:
+                opened = store.open_directory(
+                    holder,
+                    first["key"],
+                    tuple(first["generations"]),
+                    revoke=bool(first.get("revoke")),
+                    push=push,
+                )
+                if opened is None:
+                    send_msg(conn, {"status": "busy"})
+                    return
+                send_msg(conn, {"status": "ok", **opened})
             while True:
                 store.apply(holder, recv_msg(conn))
     except (ConnectionError, EOFError, OSError):
@@ -355,6 +482,38 @@ def serve_kv_session(store: KVRestoreStore, conn: socket.socket, first: dict) ->
     finally:
         store.release(holder)
         conn.close()
+
+
+def _serve_standby(
+    store: KVRestoreStore, conn: socket.socket, first: dict, holder: object
+) -> None:
+    status, pool = store.attach(
+        holder, first["key"], "standby", float(first.get("wait_s", 0.0))
+    )
+    if pool is None:
+        send_msg(conn, {"status": status})
+        return
+    send_msg(
+        conn,
+        {
+            "status": "standby",
+            "generation": pool.generation,
+            "size": pool.size,
+            "fds": [SharedFileDescriptor(os.dup(fd)) for fd in pool.fds],
+        },
+    )
+    while True:
+        msg = recv_msg(conn)
+        if msg.get("cmd") != "kv_promote":
+            continue
+        if store.promote(holder) is None:
+            send_msg(conn, {"status": "gone"})
+            continue
+        send_msg(conn, {"status": "ok"})
+        # Now the writer: hold the lease until the engine goes away.
+        while conn.recv(4096):
+            pass
+        return
 
 
 # --------------------------------------------------------------------------

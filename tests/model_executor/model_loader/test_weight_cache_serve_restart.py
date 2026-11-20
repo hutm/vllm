@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 import regex as re
 import requests
+import torch
 
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
@@ -386,3 +387,78 @@ def test_serve_restart_reuses_daemon_weights_and_kv_cache(
     assert _texts(after) == _texts(ref["results"])
     # (d) The crashed engine's prefix cache was imported.
     assert imported > 0
+
+
+def _gpu_used_bytes() -> int:
+    free, total = torch.accelerator.get_memory_info(0)
+    return total - free
+
+
+def _settled_gpu_used_bytes() -> int:
+    """GPU memory in use once a killed engine's own memory has been freed."""
+    previous = _gpu_used_bytes()
+    for _ in range(120):
+        time.sleep(1)
+        current = _gpu_used_bytes()
+        if abs(current - previous) < (64 << 20):
+            return current
+        previous = current
+    raise AssertionError("GPU memory did not settle")
+
+
+def _kv_drop(socket_dir: str, *flags: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.cli.main",
+            "preload",
+            "--kv-drop",
+            "--weight-cache-socket-dir",
+            socket_dir,
+            *flags,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_kv_drop_releases_the_retained_kv_cache(tmp_path, processes, disk_reference):
+    """`vllm preload --kv-drop` frees the KV cache the daemon keeps for the
+    next engine: it is refused while an engine is attached, the GPU memory is
+    released once the engine is gone, and the next engine starts from an empty
+    prefix cache."""
+    kv_bytes = 2 << 30
+    with tempfile.TemporaryDirectory(prefix="vllm_ipc_") as socket_dir:
+        start_daemon(tmp_path, socket_dir, processes)
+
+        writer = Server("writer", tmp_path, processes, _loader(socket_dir))
+        before = writer.run(PROMPTS)
+        # The engine holds the pool: dropping it is refused unless forced.
+        refused = _kv_drop(socket_dir)
+        assert refused.returncode == 1, refused.stdout + refused.stderr
+        assert "busy" in refused.stdout
+        writer.crash_mid_stream()
+
+        # The daemon keeps the pool after the engine is gone ...
+        retained = _settled_gpu_used_bytes()
+        dropped = _kv_drop(socket_dir)
+        assert dropped.returncode == 0, dropped.stdout + dropped.stderr
+        assert "dropped" in dropped.stdout
+        # ... and --kv-drop gives its memory back.
+        deadline = time.monotonic() + 60
+        while _gpu_used_bytes() > retained - 0.9 * kv_bytes:
+            assert time.monotonic() < deadline, "the KV memory was not released"
+            time.sleep(0.5)
+        again = _kv_drop(socket_dir)
+        assert again.returncode == 0 and "nothing retained" in again.stdout
+
+        restarted = Server("restarted", tmp_path, processes, _loader(socket_dir))
+        after = restarted.run(PROMPTS)
+        log = restarted.proc.log()
+
+    assert "KV restore: imported" not in log
+    assert after[0]["cached_tokens"] == 0
+    assert _texts(before) == _texts(disk_reference["results"])
+    assert _texts(after) == _texts(disk_reference["results"])

@@ -319,6 +319,9 @@ vllm preload --model meta-llama/Llama-3.2-1B-Instruct --tensor-parallel-size 4
 # Engines then load from the daemons
 vllm serve meta-llama/Llama-3.2-1B-Instruct --tensor-parallel-size 4 \
     --load-format ipc_cache
+
+# Free the KV cache the daemons keep for KV restore
+vllm preload --kv-drop
 ```
 
 The daemon accepts the standard engine arguments (model, dtype, quantization,

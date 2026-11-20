@@ -5,6 +5,7 @@ protocol and the scheduler's directory publishing (CPU only)."""
 
 import os
 import socket
+import tempfile
 import threading
 
 import pytest
@@ -17,6 +18,7 @@ from vllm.preload.ipc_backends.serial_utils import (
 from vllm.preload.kv_restore import (
     KVRestoreBlockPool,
     KVRestoreStore,
+    handle_kv_request,
     kv_layout_key,
     serve_kv_session,
 )
@@ -242,6 +244,137 @@ def test_restart_imports_the_directory(tmp_path):
     assert _block_id(b, b"h5") == 5
     assert b.blocks[5].block_hash_num_tokens == 20
     _close_session(b)
+
+
+class _DaemonSocket:
+    """The daemon's accept loop around a store: a real Unix socket answering
+    through the daemon's own request handler."""
+
+    def __init__(self, store, directory, name="vllm_weight_cache_0.sock"):
+        self.path = os.path.join(directory, name)
+        self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._server.bind(self.path)
+        self._server.listen()
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = self._server.accept()
+                except OSError:
+                    return
+                with conn:
+                    handle_kv_request(store, conn, recv_msg(conn))
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def close(self):
+        self._server.close()
+
+
+@pytest.fixture
+def socket_dir():
+    # AF_UNIX paths are short; pytest's tmp_path can exceed the limit.
+    with tempfile.TemporaryDirectory(prefix="kvd") as directory:
+        yield directory
+
+
+def _deposit(store, key="k"):
+    """A pool deposited and released by a dead engine; returns the daemon's fd."""
+    a = _attach(store, key)
+    recv_msg(a)
+    read_end, write_end = os.pipe()
+    fds = [SharedFileDescriptor(read_end)]
+    send_msg(a, {"cmd": "kv_deposit", "size": 4096, "fds": fds})
+    recv_msg(a)
+    os.close(write_end)
+    return a, _pool(store).fds[0]
+
+
+def test_kv_drop_frees_a_retained_pool(socket_dir):
+    from vllm.preload.kv_restore import drop_kv
+
+    store = KVRestoreStore()
+    daemon = _DaemonSocket(store, socket_dir)
+    assert drop_kv(daemon.path) == {"status": "ok", "dropped": False}
+
+    a, fd = _deposit(store)
+    a.close()
+    _wait_released(store)
+    assert drop_kv(daemon.path) == {"status": "ok", "dropped": True}
+    assert store.pool is None
+    with pytest.raises(OSError):
+        os.fstat(fd)  # the daemon closed its reference to the memory
+    # The next engine starts from an empty pool.
+    b = _attach(store)
+    assert recv_msg(b)["status"] == "fresh"
+    b.close()
+    daemon.close()
+
+
+def test_kv_drop_is_refused_while_an_engine_holds_the_pool(socket_dir):
+    from vllm.preload.kv_restore import drop_kv
+
+    store = KVRestoreStore()
+    daemon = _DaemonSocket(store, socket_dir)
+    a, fd = _deposit(store)
+    assert drop_kv(daemon.path) == {"status": "busy", "dropped": False}
+    assert store.pool is not None
+    os.fstat(fd)
+
+    # --force drops it anyway; the engine keeps only its own mapping.
+    assert drop_kv(daemon.path, force=True) == {"status": "ok", "dropped": True}
+    assert store.pool is None
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    a.close()
+    daemon.close()
+
+
+def test_kv_drop_also_forgets_the_prefix_directory(socket_dir):
+    from vllm.preload.kv_restore import drop_kv
+
+    store = KVRestoreStore()
+    daemon = _DaemonSocket(store, socket_dir)
+    scheduler = _session(
+        store, {"cmd": "kv_directory", "key": "k", "generations": ("g",)}
+    )
+    assert recv_msg(scheduler)["status"] == "ok"
+    assert drop_kv(daemon.path)["status"] == "busy"
+    scheduler.close()
+    for _ in range(3000):  # 30 s: generous under a loaded CI host
+        if _directory(store).holder is None:
+            break
+        threading.Event().wait(0.01)
+    assert drop_kv(daemon.path) == {"status": "ok", "dropped": True}
+    assert store.directory is None
+    daemon.close()
+
+
+def test_preload_kv_drop_visits_every_daemon_and_reports_busy(socket_dir, capsys):
+    from vllm.entrypoints.cli.preload import _kv_drop
+
+    assert _kv_drop(socket_dir, force=False) == 2  # no daemon running
+
+    idle, held = KVRestoreStore(), KVRestoreStore()
+    daemons = [
+        _DaemonSocket(idle, socket_dir, "vllm_weight_cache_a.sock"),
+        _DaemonSocket(held, socket_dir, "vllm_weight_cache_b.sock"),
+        # The draft group's daemon is not asked.
+        _DaemonSocket(KVRestoreStore(), socket_dir, "vllm_weight_cache_b_draft.sock"),
+    ]
+    a, _ = _deposit(held)
+    assert _kv_drop(socket_dir, force=False) == 1
+    out = capsys.readouterr().out
+    assert "vllm_weight_cache_a.sock: nothing retained" in out
+    assert "vllm_weight_cache_b.sock: busy" in out
+    assert "draft" not in out
+    assert held.pool is not None
+
+    assert _kv_drop(socket_dir, force=True) == 0
+    assert held.pool is None
+    a.close()
+    for daemon in daemons:
+        daemon.close()
 
 
 @pytest.mark.parametrize("requested", [None, False, True])

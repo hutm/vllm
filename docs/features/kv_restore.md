@@ -85,8 +85,56 @@ value for every engine.
 | The engine is killed while decoding | The next engine restores the committed blocks only |
 | The daemon stops while the engine runs | The engine keeps serving, and there is nothing to restore after it exits |
 | The daemon stops reading the engine's reports or closes its session while it runs | The engine stops with `KVRestoreLeaseLost` before its next step, rather than rewrite blocks the daemon still lists |
+| A request reaches a standby that is not promoted | The standby rejects it |
+| No writer's KV cache appears within `kv_restore_wait_s` | The standby fails to start |
 
-## Dropping the retained KV cache
+## Warm standby
+
+An orchestrator that wants a faster failover than a restart can run a *standby*
+engine next to the writer on the same GPU and promote it when the writer dies.
+The standby maps the writer's KV cache and the daemon's weights, so it needs
+almost no extra GPU memory, and it can be fully initialized and warmed up
+before it is needed. Start it with the role set in the loader configuration:
+
+```bash
+vllm serve Qwen/Qwen3-0.6B \
+    --load-format ipc_cache \
+    --model-loader-extra-config '{"kv_restore": true, "kv_restore_role": "standby"}'
+```
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `kv_restore_role` | `"writer"` | `"standby"` maps the writer's KV cache without writing it and takes no lease. |
+| `kv_restore_wait_s` | `1800` | How long a standby waits at startup for the writer to create its KV cache. |
+
+A standby serves nothing until it is promoted: it rejects requests, because its
+scheduler would write into blocks the writer is serving from. The orchestrator
+drives it with engine utilities (`collective_rpc` on the workers, `engine_core`
+calls on the engine core):
+
+- `kv_restore_warmup(token_counts)` runs dummy forward passes at the given batch
+  sizes without writing any KV block, so the first requests after promotion do
+  not pay for kernel compilation. The batch sizes should cover the requests that
+  the writer has in flight; the dummy runs also cover them on top of cached
+  context.
+- `kv_restore_promote(timeout_s, quarantine_grace_s=2.0)` makes every worker take
+  over its GPU's KV cache at once, revoking the old writer without waiting for
+  it (it may be frozen), and has the engine adopt the committed prefix cache.
+  It returns the number of adopted blocks and can be repeated.
+- `kv_restore_release_quarantine()` ends the quarantine of the blocks the old
+  writer might still write, once the orchestrator knows that its GPU work has
+  stopped.
+
+When a standby is promoted, the blocks the old writer had allocated but not
+committed, and the blocks it still evicts or allocates after the revocation, are
+quarantined: they stay out of reuse until its session is gone plus
+`quarantine_grace_s`. Engine core and worker processes of an engine that uses KV
+restore are killed when their parent exits, so a crashed frontend cannot leave a
+revoked writer running.
+
+Beyond the [limits](#limits) above, only one writer holds a GPU's KV cache at a
+time; standbys never write it. Standby and failover runs have also been done at
+tensor parallel size 4.
 
 `vllm preload --kv-drop` makes every daemon in the socket directory free the
 KV cache it retains:

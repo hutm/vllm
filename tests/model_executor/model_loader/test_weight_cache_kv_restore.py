@@ -262,17 +262,7 @@ def _directory_server(store: KVRestoreStore, tmp_path) -> str:
 
 def test_restart_imports_the_directory(tmp_path):
     store = KVRestoreStore()
-    path = str(tmp_path / "d.sock")
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(path)
-    server.listen()
-
-    def serve():
-        while True:
-            conn, _ = server.accept()
-            serve_kv_session(store, conn, recv_msg(conn))
-
-    threading.Thread(target=serve, daemon=True).start()
+    path = _directory_server(store, tmp_path)
 
     # Engine A publishes two committed blocks, then dies.
     a = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
@@ -295,6 +285,47 @@ def test_restart_imports_the_directory(tmp_path):
     assert _block_id(b, b"h5") == 5
     assert b.blocks[5].block_hash_num_tokens == 20
     _close_session(b)
+
+
+class _RecordingStore(KVRestoreStore):
+    def __init__(self):
+        super().__init__()
+        self.ops: list[dict] = []
+
+    def apply(self, holder, msg):
+        self.ops.append(msg)
+        super().apply(holder, msg)
+
+
+def test_restart_retracts_directory_entries_it_could_not_import_once(tmp_path):
+    store = _RecordingStore()
+    path = _directory_server(store, tmp_path)
+    a = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert a.start_kv_restore(path, ["g0"], restored=False) == 0
+    _cache(a, 1, b"h1")
+    _cache(a, 5, b"h5")
+    out = _Out()
+    a.on_step_scheduled(out)
+    a.on_step_output_processed(out)
+    _close_session(a)
+    for _ in range(3000):  # 30 s: generous under a loaded CI host
+        if _directory(store).holder is None:
+            break
+        threading.Event().wait(0.01)
+    store.ops.clear()
+
+    # Engine B already caches h5 in another block, so block 5 cannot be imported.
+    b = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    _cache(b, 2, b"h5")
+    assert b.start_kv_restore(path, ["g0"], restored=True) == 1
+    for _ in range(500):
+        if any(op["op"] == "evict" for op in store.ops):
+            break
+        threading.Event().wait(0.01)
+    _close_session(b)
+    assert [op for op in store.ops if op["op"] == "evict"] == [
+        {"op": "evict", "block_ids": [5]}
+    ]
 
 
 class _DaemonSocket:
@@ -597,6 +628,72 @@ def test_promote_revokes_a_writer_that_is_still_connected():
     assert _pool(store).holder is holder
 
 
+def _wait(cond):
+    for _ in range(3000):  # 30 s: generous under a loaded CI host
+        if cond():
+            return
+        threading.Event().wait(0.01)
+    raise AssertionError("condition not met")
+
+
+def test_promotion_fences_the_old_writer_and_quarantines_what_it_touches(tmp_path):
+    store = KVRestoreStore()
+    path = _directory_server(store, tmp_path)
+
+    # Writer A: blocks 1 and 5 committed; 2 and 3 allocated, not committed.
+    a = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert a.start_kv_restore(path, ["g0"], restored=False) == 0
+    _cache(a, 1, b"h1")
+    _cache(a, 5, b"h5")
+    out = _Out()
+    a.on_step_scheduled(out)
+    a.on_step_output_processed(out)
+    a._send({"op": "live", "alloc": [2, 3], "free": []})
+    a._flush()
+    _wait(lambda: _directory(store).live == {2, 3})
+
+    # Standby B is promoted while A is still connected (frozen).
+    b = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+    assert b.start_kv_restore(path, ["g0"], restored=True, revoke=True) == 2
+    assert set(b._quarantine) == {2, 3}
+    assert b._quarantine_deadline is None  # A's session is still open
+    assert _block_id(b, b"h5") == 5
+
+    # A's late messages: its commit is ignored; its evict of adopted block 5
+    # and its allocation of block 4 quarantine them in B.
+    a._send({"op": "commit", "blocks": [(6, b"h6", 28)]})
+    a._send({"op": "evict", "block_ids": [5]})
+    a._send({"op": "live", "alloc": [4], "free": []})
+    a._flush()
+    _wait(lambda: _directory(store).quarantine >= {2, 3, 4, 5})
+    _wait(lambda: _released(b) == {2, 3, 4, 5})
+    assert 6 not in _directory(store).entries
+    assert 5 not in _directory(store).entries
+    assert b.cached_block_hash_to_block.get_one_block(b"h5") is None
+    free = b.get_num_free_blocks()
+
+    # A exits: the quarantine ends after the grace period.
+    _close_session(a)
+    b._quarantine_grace_s = 0.05
+    _wait(lambda: _polled(b)._quarantine_deadline is not None)
+    threading.Event().wait(0.1)
+    assert b.get_num_free_blocks() == free + 4
+    assert not b._quarantine
+    b._flush()  # the release is reported with the next step's reports
+    _wait(lambda: not _directory(store).quarantine)
+    _close_session(b)
+
+
+def test_a_block_in_use_is_quarantined_once_freed(tmp_path):
+    pool, daemon_end = _pool_with_session()
+    blocks = pool.get_new_blocks(1)
+    pool._quarantine_ids([blocks[0].block_id])
+    assert blocks[0].block_id in pool._pending_quarantine
+    pool.free_blocks(blocks)
+    assert blocks[0].block_id in pool._quarantine
+    assert pool.get_num_free_blocks() == 6  # 8 blocks - null - quarantined
+
+
 def test_promotion_quarantines_the_old_writers_uncommitted_blocks():
     store = KVRestoreStore()
     old = object()
@@ -612,4 +709,39 @@ def test_promotion_quarantines_the_old_writers_uncommitted_blocks():
         "entries": [(1, b"h1", 16)],
         "quarantine": [2, 3],
         "fenced_open": False,
+    }
+
+
+def test_pool_quarantines_blocks_until_the_grace_or_an_explicit_release():
+    pool, daemon_end = _pool_with_session()
+    free = pool.get_num_free_blocks()
+    pool._quarantine_ids([2, 3])
+    assert pool.get_num_free_blocks() == free - 2
+    got = pool.get_new_blocks(free - 2)
+    assert {b.block_id for b in got}.isdisjoint({2, 3})
+    pool.free_blocks(got)
+
+    # The orchestrator proved the old writer's GPU work stopped.
+    assert pool.release_quarantine() == 2
+    pool._flush()
+    assert recv_msg(daemon_end) == {"op": "live", "alloc": [], "free": [2, 3]}
+    assert pool.get_num_free_blocks() == free
+
+    # Without an explicit release, the grace period ends the quarantine.
+    pool._quarantine_ids([4])
+    pool._quarantine_deadline = 0.0
+    assert pool.get_num_free_blocks() == free
+    pool._flush()
+    assert recv_msg(daemon_end) == {"op": "live", "alloc": [], "free": [4]}
+
+
+def test_live_blocks_are_reported_before_the_step_runs():
+    pool, daemon_end = _pool_with_session()
+    blocks = pool.get_new_blocks(2)
+    pool.free_blocks(blocks[1:])
+    pool.on_step_scheduled(_Out())
+    assert recv_msg(daemon_end) == {
+        "op": "live",
+        "alloc": [blocks[0].block_id],
+        "free": [blocks[1].block_id],
     }

@@ -1149,15 +1149,20 @@ class EngineCore:
         )
 
         backend = self.vllm_config.model_config.sleep_mode_backend
-        preserves_kv = SleepModeBackendFactory.get_backend_class(
-            backend
-        ).preserves_kv_cache(level)
+        # The extensible KV cache lives outside the backend's allocator and
+        # `Worker.sleep` releases its pages, so its contents never survive.
+        preserves_kv = (
+            SleepModeBackendFactory.get_backend_class(backend).preserves_kv_cache(level)
+            and not self.vllm_config.cache_config.enable_extensible_kv_cache
+        )
         if clear_cache is None:
             return not preserves_kv
         if not clear_cache and not preserves_kv:
             raise ValueError(
                 f"sleep(level={level}, clear_cache=False) requires a sleep-mode "
-                f"backend that preserves KV cache contents; {backend!r} does not."
+                f"backend that preserves KV cache contents; {backend!r} does not, "
+                "or the extensible KV cache is on (pass "
+                "--no-enable-extensible-kv-cache)."
             )
         return clear_cache
 

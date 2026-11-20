@@ -48,6 +48,16 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+KV_RESTORE_BLOCK_POOL = (
+    "vllm.model_executor.model_loader.weight_cache.kv_restore.KVRestoreBlockPool"
+)
+
+
+def kv_restore_enabled(vllm_config: "VllmConfig") -> bool:
+    load_config = vllm_config.load_config
+    extra = load_config.model_loader_extra_config or {}
+    return load_config.load_format == "ipc_cache" and bool(extra.get("kv_restore"))
+
 
 def _digest(parts: Any) -> str:
     return hashlib.sha256(repr(parts).encode()).hexdigest()

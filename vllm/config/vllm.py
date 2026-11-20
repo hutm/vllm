@@ -2222,6 +2222,7 @@ class VllmConfig:
 
         self._disable_cudagraphs_for_stock_torch_compile()
         self._validate_model_runner()
+        self._keep_kv_cache_fixed_for_kv_restore()
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
@@ -3411,6 +3412,25 @@ class VllmConfig:
             unsupported.append("multimodal tower and connector LoRA")
 
         return unsupported
+
+    def _keep_kv_cache_fixed_for_kv_restore(self) -> None:
+        """KV restore keeps the KV cache in one allocation held by the weight
+        cache daemon, which a growable cache cannot be: keep the extensible KV
+        cache off unless it was asked for, which is an error."""
+        extra = self.load_config.model_loader_extra_config or {}
+        if self.load_config.load_format != "ipc_cache" or not extra.get("kv_restore"):
+            return
+        if self.cache_config.enable_extensible_kv_cache:
+            raise ValueError(
+                "enable_extensible_kv_cache: KV restore keeps the KV cache in one "
+                "allocation held by the weight cache daemon, which a growable "
+                "cache cannot be."
+            )
+        if self.cache_config.enable_extensible_kv_cache is None:
+            logger.info_once(
+                "Extensible KV cache off: KV restore needs a fixed-size KV cache."
+            )
+        self.cache_config.enable_extensible_kv_cache = False
 
     def _resolve_extensible_kv_cache(self) -> None:
         """Settle `enable_extensible_kv_cache`: on where supported if unset, an

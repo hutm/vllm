@@ -1666,6 +1666,33 @@ def test_ipc_loader_detects_daemon_exit(monkeypatch):
         theirs.close()
 
 
+def test_daemon_without_kv_restore_state_serves_its_own_requests():
+    """KV restore requests are an addition to the daemon's protocol: a daemon
+    whose KV store was never set up still answers its own requests, and
+    answers KV restore requests as unknown."""
+    import socket
+
+    from vllm.model_executor.model_loader.weight_cache import daemon
+    from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils import (  # noqa: E501
+        recv_msg,
+        send_msg,
+    )
+
+    server = object.__new__(daemon.WeightCacheDaemon)
+    for request, reply in (
+        ({"cmd": "get_state"}, {"status": "error", "message": "Missing cache_key"}),
+        (
+            {"cmd": "kv_probe"},
+            {"status": "error", "message": "Unknown command 'kv_probe'"},
+        ),
+    ):
+        engine, daemon_end = socket.socketpair()
+        with engine, daemon_end:
+            send_msg(engine, request)
+            server._handle_connection(daemon_end)
+            assert recv_msg(engine) == reply
+
+
 def test_daemon_capture_releases_registered_model_layers():
     """Global layer registries must not retain the daemon's original model."""
     import weakref

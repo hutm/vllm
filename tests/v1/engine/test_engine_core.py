@@ -850,7 +850,8 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     core.model_executor = MagicMock()
     core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
     core.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(sleep_mode_backend="cumem")
+        model_config=SimpleNamespace(sleep_mode_backend="cumem"),
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=False),
     )
     scheduler = MagicMock()
     core.scheduler = scheduler
@@ -1051,7 +1052,8 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     core.model_executor = MagicMock()
     core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
     core.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(sleep_mode_backend="cumem")
+        model_config=SimpleNamespace(sleep_mode_backend="cumem"),
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=False),
     )
     core.scheduler = MagicMock()
     core.scheduler.has_requests.side_effect = [True, True, False]

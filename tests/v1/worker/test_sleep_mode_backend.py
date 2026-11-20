@@ -150,14 +150,17 @@ def kv_preserving_backend():
     SleepModeBackendFactory._registry.pop(name, None)
 
 
-def _sleep_decision(backend: str, level: int, clear_cache: bool | None) -> bool:
+def _sleep_decision(
+    backend: str, level: int, clear_cache: bool | None, extensible: bool = False
+) -> bool:
     from types import SimpleNamespace
 
     from vllm.v1.engine.core import EngineCore
 
     core = object.__new__(EngineCore)
     core.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(sleep_mode_backend=backend)
+        model_config=SimpleNamespace(sleep_mode_backend=backend),
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=extensible),
     )
     return core._sleep_clears_prefix_cache(level, clear_cache)
 
@@ -178,6 +181,15 @@ def test_sleep_keeps_prefix_cache_when_backend_preserves_kv(
     assert _sleep_decision(kv_preserving_backend, level, False) is False
     # Callers can still ask for a reset, e.g. before loading new weights.
     assert _sleep_decision(kv_preserving_backend, level, True) is True
+
+
+def test_the_extensible_kv_cache_never_survives_sleep(kv_preserving_backend):
+    """Worker.sleep releases the extensible cache's pages, so a backend that
+    preserves KV in its own allocator does not preserve this cache: the prefix
+    cache must be reset, and keeping it must be refused."""
+    assert _sleep_decision(kv_preserving_backend, 1, None, extensible=True) is True
+    with pytest.raises(ValueError, match="extensible KV cache"):
+        _sleep_decision(kv_preserving_backend, 1, False, extensible=True)
 
 
 def test_level_zero_sleep_only_clears_when_asked():

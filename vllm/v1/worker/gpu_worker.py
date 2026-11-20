@@ -93,6 +93,8 @@ from vllm.preload.kv_restore import (
     KVRestoreClient,
     kv_layout_key,
     kv_restore_enabled,
+    kv_restore_role,
+    kv_restore_wait_s,
 )
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
@@ -1094,7 +1096,11 @@ class Worker(WorkerBase):
         client = getattr(self, "_kv_restore", None)
         if client is None:
             loader = IpcWeightCacheLoader(self.load_config)
-            client = self._kv_restore = KVRestoreClient(loader._resolve_socket_path())
+            client = self._kv_restore = KVRestoreClient(
+                loader._resolve_socket_path(),
+                role=kv_restore_role(self.vllm_config),
+                standby_wait_s=kv_restore_wait_s(self.vllm_config),
+            )
         return client
 
     def _kv_restore_holds_live_kv(self) -> bool:
@@ -1115,9 +1121,14 @@ class Worker(WorkerBase):
     def _kv_restore_snapshot(self, snapshot: MemorySnapshot) -> MemorySnapshot:
         """`snapshot` with the KV memory the daemon holds for this worker to
         re-attach counted as free: it is in use at startup but becomes this
-        engine's (or is freed before the engine allocates its own)."""
+        engine's (or is freed before the engine allocates its own). A standby
+        maps the writer's pool instead of allocating its own."""
         pool = self.kv_restore_probe()
-        if pool and not pool["busy"]:
+        standby = (
+            kv_restore_enabled(self.vllm_config)
+            and kv_restore_role(self.vllm_config) == "standby"
+        )
+        if pool and (standby or not pool["busy"]):
             snapshot = copy.copy(snapshot)
             snapshot.free_memory += pool["size"]
         return snapshot
@@ -1125,6 +1136,13 @@ class Worker(WorkerBase):
     def kv_restore_status(self) -> dict | None:
         client = getattr(self, "_kv_restore", None)
         return None if client is None else client.status()
+
+    def kv_restore_promote(self, timeout_s: float) -> None:
+        """Take over this GPU's KV pool from the (gone) writer."""
+        client = getattr(self, "_kv_restore", None)
+        if client is None or client.allocation is None:
+            raise RuntimeError("KV restore: this worker has no standby KV pool")
+        client.promote(timeout_s)
 
     def _kv_restore_allocate(
         self, kv_cache_config: KVCacheConfig
@@ -1138,6 +1156,8 @@ class Worker(WorkerBase):
         def allocate(nbytes: int) -> torch.Tensor:
             key = kv_layout_key(kv_cache_config, nbytes, self.vllm_config)
             buf = client.attach(key, nbytes, kv_cache_config.num_blocks, self.device)
+            if buf is None and client.role == "standby":
+                raise RuntimeError("KV restore standby: the daemon is unreachable")
             if buf is None:
                 buf = torch.zeros(nbytes, dtype=torch.int8, device=self.device)
             return buf

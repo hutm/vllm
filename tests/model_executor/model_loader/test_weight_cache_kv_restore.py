@@ -7,6 +7,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -17,6 +18,7 @@ from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils imp
 )
 from vllm.model_executor.model_loader.weight_cache.kv_restore import (
     KVRestoreBlockPool,
+    KVRestoreLeaseLost,
     KVRestoreStore,
     handle_kv_request,
     kv_layout_key,
@@ -191,14 +193,35 @@ def test_blocks_commit_after_their_step_output_and_evictions_go_first():
     _cache(pool, 3, b"h3")
     pool.on_step_scheduled(step2)
 
-    # Block 2 is evicted for reuse: retracted at once, never committed.
+    # Block 2 is evicted for reuse: retracted before the step that may rewrite
+    # it is dispatched (nothing is sent per block), never committed.
     pool._maybe_evict_cached_block(pool.blocks[2])
+    pool.on_step_scheduled(_Out())
     assert recv_msg(daemon) == {"op": "evict", "block_ids": [2]}
 
     pool.on_step_output_processed(step1)
     assert recv_msg(daemon) == {"op": "commit", "blocks": [(1, b"h1", 4)]}
     pool.on_step_output_processed(step2)
     assert recv_msg(daemon) == {"op": "commit", "blocks": [(3, b"h3", 12)]}
+
+
+def test_reports_are_batched_into_one_send_per_step():
+    pool, daemon = _pool_with_session()
+    for block_id in (1, 2, 3, 4):
+        _cache(pool, block_id, b"h%d" % block_id)
+    pool.on_step_scheduled(_Out())
+    for block_id in (1, 2, 3):
+        pool._maybe_evict_cached_block(pool.blocks[block_id])
+    # Nothing touched the socket per block.
+    daemon.setblocking(False)
+    with pytest.raises(BlockingIOError):
+        daemon.recv(1)
+    daemon.settimeout(5)
+    pool.on_step_scheduled(_Out())
+    assert recv_msg(daemon) == {"op": "evict", "block_ids": [1, 2, 3]}
+    daemon.setblocking(False)
+    with pytest.raises(BlockingIOError):
+        daemon.recv(1)
 
 
 def test_reset_prefix_cache_clears_the_directory():
@@ -375,6 +398,79 @@ def test_preload_kv_drop_visits_every_daemon_and_reports_busy(socket_dir, capsys
     a.close()
     for daemon in daemons:
         daemon.close()
+
+
+class _FakeDaemon:
+    """A daemon that completes the directory handshake and then misbehaves."""
+
+    def __init__(self, tmp_path):
+        self.path = str(tmp_path / "fake.sock")
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(self.path)
+        self.server.listen()
+        self.conn: socket.socket | None = None
+        self.opened = threading.Event()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        conn, _ = self.server.accept()
+        recv_msg(conn)
+        send_msg(conn, {"status": "ok", "entries": []})
+        self.conn = conn
+        self.opened.set()
+
+    def pool(self, send_timeout_s: float = 0.3) -> KVRestoreBlockPool:
+        pool = KVRestoreBlockPool(8, enable_caching=True, hash_block_size=4)
+        pool.send_timeout_s = send_timeout_s
+        assert pool.start_kv_restore(self.path, ["g0"], restored=False) == 0
+        assert self.opened.wait(5)
+        return pool
+
+
+def test_a_daemon_that_stops_reading_ends_the_engine_within_the_timeout(tmp_path):
+    daemon = _FakeDaemon(tmp_path)  # never reads after the handshake
+    pool = daemon.pool(send_timeout_s=0.3)
+    started = time.monotonic()
+    with pytest.raises(KVRestoreLeaseLost, match="lost the writer lease"):
+        # Evictions far beyond any socket buffer: the send must give up.
+        pool._send({"op": "evict", "block_ids": list(range(2_000_000))})
+        pool.on_step_scheduled(_Out())
+    assert time.monotonic() - started < 10
+    # Lost stays lost: no further step is dispatched.
+    with pytest.raises(KVRestoreLeaseLost):
+        pool.on_step_scheduled(_Out())
+
+
+def test_a_dropped_session_ends_the_engine_before_the_next_step(tmp_path):
+    daemon = _FakeDaemon(tmp_path)
+    pool = daemon.pool()
+    _cache(pool, 1, b"h1")
+    pool.on_step_scheduled(_Out())  # healthy
+    assert daemon.conn is not None
+    daemon.conn.close()  # the daemon drops this engine, but keeps running
+    pool._maybe_evict_cached_block(pool.blocks[1])
+    with pytest.raises(KVRestoreLeaseLost):
+        for _ in range(100):  # the first send after the drop may still succeed
+            pool._send({"op": "evict", "block_ids": [1]})
+            pool.on_step_scheduled(_Out())
+            time.sleep(0.01)
+
+
+def test_a_vanished_daemon_does_not_stop_the_engine(tmp_path):
+    daemon = _FakeDaemon(tmp_path)
+    pool = daemon.pool()
+    assert daemon.conn is not None
+    daemon.conn.close()
+    daemon.server.close()
+    os.unlink(daemon.path)  # nobody can import this pool any more
+    for _ in range(100):
+        pool._send({"op": "evict", "block_ids": [1]})
+        pool.on_step_scheduled(_Out())
+        if pool._session is None:
+            break
+        time.sleep(0.01)
+    assert pool._session is None  # restore is off, serving continues
+    pool.on_step_scheduled(_Out())
 
 
 @pytest.mark.parametrize("requested", [None, False, True])

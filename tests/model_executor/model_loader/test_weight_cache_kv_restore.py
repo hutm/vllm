@@ -153,15 +153,23 @@ def test_layout_key_covers_the_weights(dist_init):
 def test_directory_survives_only_with_matching_generations():
     store = KVRestoreStore()
     holder = object()
-    assert store.open_directory(holder, "dk", ("g0",)) == []
+    opened = store.open_directory(holder, "dk", ("g0",))
+    assert opened is not None and opened["entries"] == []
     store.apply(holder, {"op": "commit", "blocks": [(1, b"h1", 16), (2, b"h2", 32)]})
     store.apply(holder, {"op": "evict", "block_ids": [2]})
     store.release(holder)
 
-    assert store.open_directory(object(), "dk", ("g0",)) == [(1, b"h1", 16)]
+    assert store.open_directory(object(), "dk", ("g0",)) == {
+        "entries": [(1, b"h1", 16)],
+        "quarantine": [],
+        "fenced_open": False,
+    }
+    # A second scheduler is refused while the first holds the directory.
+    assert store.open_directory(object(), "dk", ("g0",)) is None
     store.release(_directory(store).holder)
     # A worker re-allocated its KV (new generation): nothing is reusable.
-    assert store.open_directory(object(), "dk", ("g1",)) == []
+    opened = store.open_directory(object(), "dk", ("g1",))
+    assert opened is not None and opened["entries"] == []
 
 
 class _Out:
@@ -230,6 +238,26 @@ def test_reset_prefix_cache_clears_the_directory():
     pool.on_step_scheduled(_Out())
     assert pool.reset_prefix_cache()
     assert recv_msg(daemon) == {"op": "clear"}
+
+
+def _directory_server(store: KVRestoreStore, tmp_path) -> str:
+    """A daemon socket serving each KV session on its own thread."""
+    path = str(tmp_path / "d.sock")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen()
+
+    def serve():
+        while True:
+            conn, _ = server.accept()
+            threading.Thread(
+                target=serve_kv_session,
+                args=(store, conn, recv_msg(conn)),
+                daemon=True,
+            ).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return path
 
 
 def test_restart_imports_the_directory(tmp_path):
@@ -301,7 +329,7 @@ def socket_dir():
         yield directory
 
 
-def _deposit(store, key="k"):
+def _retained_pool(store, key="k"):
     """A pool deposited and released by a dead engine; returns the daemon's fd."""
     a = _attach(store, key)
     recv_msg(a)
@@ -320,7 +348,7 @@ def test_kv_drop_frees_a_retained_pool(socket_dir):
     daemon = _DaemonSocket(store, socket_dir)
     assert drop_kv(daemon.path) == {"status": "ok", "dropped": False}
 
-    a, fd = _deposit(store)
+    a, fd = _retained_pool(store)
     a.close()
     _wait_released(store)
     assert drop_kv(daemon.path) == {"status": "ok", "dropped": True}
@@ -339,7 +367,7 @@ def test_kv_drop_is_refused_while_an_engine_holds_the_pool(socket_dir):
 
     store = KVRestoreStore()
     daemon = _DaemonSocket(store, socket_dir)
-    a, fd = _deposit(store)
+    a, fd = _retained_pool(store)
     assert drop_kv(daemon.path) == {"status": "busy", "dropped": False}
     assert store.pool is not None
     os.fstat(fd)
@@ -385,7 +413,7 @@ def test_preload_kv_drop_visits_every_daemon_and_reports_busy(socket_dir, capsys
         # The draft group's daemon is not asked.
         _DaemonSocket(KVRestoreStore(), socket_dir, "vllm_weight_cache_b_draft.sock"),
     ]
-    a, _ = _deposit(held)
+    a, _ = _retained_pool(held)
     assert _kv_drop(socket_dir, force=False) == 1
     out = capsys.readouterr().out
     assert "vllm_weight_cache_a.sock: nothing retained" in out
@@ -498,3 +526,90 @@ def test_kv_restore_keeps_the_kv_cache_fixed_size(requested, kv_restore):
         assert config.cache_config.enable_extensible_kv_cache is False
     elif requested is not None:
         assert config.cache_config.enable_extensible_kv_cache is requested
+
+
+# -- standby and promotion ---------------------------------------------------
+
+
+def _standby(store, key="k", wait_s=5.0):
+    return _session(
+        store,
+        {
+            "cmd": "kv_attach",
+            "role": "standby",
+            "key": key,
+            "nbytes": 4,
+            "num_blocks": 2,
+            "wait_s": wait_s,
+        },
+    )
+
+
+def _deposit(store, key="k"):
+    read_end, write_end = os.pipe()
+    a = _attach(store, key)
+    assert recv_msg(a)["status"] == "fresh"
+    fds = [SharedFileDescriptor(read_end)]
+    send_msg(a, {"cmd": "kv_deposit", "size": 4096, "fds": fds})
+    generation = recv_msg(a)["generation"]
+    return a, write_end, generation
+
+
+def test_standby_waits_for_the_writers_pool_and_maps_it_without_the_lease():
+    store = KVRestoreStore()
+    # The standby usually boots next to the writer and attaches first.
+    standby = _standby(store)
+    other = _standby(store)
+    a, write_end, generation = _deposit(store)
+    for s in (standby, other):
+        reply = recv_msg(s)
+        (fd,) = reply.pop("fds")
+        assert reply == {"status": "standby", "generation": generation, "size": 4096}
+        os.write(write_end, b"x")
+        assert os.read(fd.fileno(), 1) == b"x"  # the writer's memory
+        fd.close()
+    # Standbys never take the lease: a second writer is still refused.
+    assert recv_msg(_attach(store))["status"] == "busy"
+    assert _pool(store).holder is not None and len(_pool(store).standbys) == 2
+
+
+def test_standby_with_another_layout_or_no_writer_is_refused():
+    store = KVRestoreStore()
+    assert recv_msg(_standby(store, wait_s=0.05))["status"] == "timeout"
+    _deposit(store, key="k")
+    assert recv_msg(_standby(store, key="other"))["status"] == "mismatch"
+
+
+def test_promote_revokes_a_writer_that_is_still_connected():
+    """The old writer may be frozen (e.g. stuck in a collective with a dead
+    rank): promotion takes the lease at once, without waiting for it."""
+    store = KVRestoreStore()
+    a, _, _ = _deposit(store)
+    s = _standby(store)
+    assert recv_msg(s)["status"] == "standby"
+
+    send_msg(s, {"cmd": "kv_promote"})
+    assert recv_msg(s) == {"status": "ok"}  # writer A is still connected
+    holder = _pool(store).holder
+    assert holder is not None and not _pool(store).standbys
+    a.close()  # the revoked writer's later exit does not drop the new lease
+    threading.Event().wait(0.1)
+    assert _pool(store).holder is holder
+
+
+def test_promotion_quarantines_the_old_writers_uncommitted_blocks():
+    store = KVRestoreStore()
+    old = object()
+    store.open_directory(old, "dk", ("g0",))
+    store.apply(old, {"op": "commit", "blocks": [(1, b"h1", 16)]})
+    # Blocks 1-4 allocated; 4 freed again; 2 and 3 never committed.
+    store.apply(old, {"op": "live", "alloc": [1, 2, 3, 4], "free": []})
+    store.apply(old, {"op": "live", "alloc": [], "free": [4]})
+    store.release(old)  # the old writer's scheduler died
+
+    opened = store.open_directory(object(), "dk", ("g0",))
+    assert opened == {
+        "entries": [(1, b"h1", 16)],
+        "quarantine": [2, 3],
+        "fenced_open": False,
+    }

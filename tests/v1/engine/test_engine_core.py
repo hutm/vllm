@@ -1094,3 +1094,14 @@ def test_pause_synchronizes_device_before_cache_reset(deferred: bool):
     else:
         assert result is None
     assert order == ["synchronize_device", "reset_caches"]
+
+
+def test_unpromoted_kv_restore_standby_rejects_requests():
+    """A standby maps the writer's live KV pool; a request it schedules would
+    write into blocks the writer is serving from."""
+    core = object.__new__(EngineCore)
+    core._kv_restore_standby = True
+    core._kv_restore_promoted = False
+
+    with pytest.raises(RuntimeError, match="until the engine is promoted"):
+        core.preprocess_add_request(MagicMock())

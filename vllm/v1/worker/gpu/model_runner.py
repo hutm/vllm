@@ -19,7 +19,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -694,11 +694,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profiling: bool = False,
         kv_cache_allocation_context: AbstractContextManager | None = None,
         extensible: bool = False,
+        kv_cache_allocate: Callable[[int], torch.Tensor] | None = None,
     ) -> None:
         """Initialize the KV cache and everything that depends on its layout.
 
         With `extensible=True`, num_blocks is a capacity: address space is
         reserved for it but only the null block is committed before capture.
+        Otherwise `kv_cache_allocate` replaces the default zeroed backing
+        allocation (see `allocate_kv_cache`), e.g. with memory held outside
+        this process whose contents are already valid.
         """
         # GPUWorker finalizes the PD interleave before KV cache initialization.
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
@@ -854,7 +858,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # to its own attention support.
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
-        allocate_fn = None
+        allocate_fn = kv_cache_allocate
         if self.extensible_kv_cache is not None:
             allocate_fn = self.extensible_kv_cache.allocate
 

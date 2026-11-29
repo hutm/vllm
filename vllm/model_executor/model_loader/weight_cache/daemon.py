@@ -113,6 +113,7 @@ from vllm.distributed import (
 from vllm.distributed.device_communicators.flashinfer_all_reduce import (
     destroy_fi_ar_workspace,
 )
+from vllm.distributed.parallel_state import set_custom_all_reduce
 from vllm.logger import configure_logging, init_logger
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
@@ -167,6 +168,12 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.workspace import init_workspace_manager
 
 logger = init_logger("vllm.model_executor.model_loader.weight_cache.daemon")
+
+
+def _configure_custom_all_reduce(parallel_config: ParallelConfig) -> None:
+    """Honor `--disable-custom-all-reduce` like engine workers do before they
+    build their TP group."""
+    set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
 
 
 class WeightCacheDaemon:
@@ -272,6 +279,7 @@ class WeightCacheDaemon:
 
     def load_model(self) -> None:
         torch.accelerator.set_device_index(self.device_index)
+        _configure_custom_all_reduce(self.vllm_config.parallel_config)
         # Outside the config context so the daemon keeps its own rendezvous
         # instead of the engine's; model parallel groups (TP/DP/EP) are then
         # carved out of this world group like in the engine.

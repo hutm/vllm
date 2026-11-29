@@ -9,8 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 from vllm.config import ParallelConfig
+from vllm.distributed import parallel_state
 from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.cli import preload
+from vllm.model_executor.model_loader.weight_cache.daemon import (
+    _configure_custom_all_reduce,
+)
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.executor import multiproc_executor
 
@@ -69,3 +73,12 @@ def test_an_explicit_omp_num_threads_wins(monkeypatch):
     monkeypatch.setenv("VLLM_OMP_NUM_THREADS_SET_BY_VLLM", "")
     monkeypatch.delenv("VLLM_OMP_NUM_THREADS_SET_BY_VLLM")
     assert _env_when_daemons_spawn(monkeypatch, tp_size=4) == "3"
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_daemons_honor_disable_custom_all_reduce(monkeypatch, disabled):
+    """Engine workers set this before building their TP group; a daemon that
+    does not always sets up custom all-reduce and its P2P IPC buffers."""
+    monkeypatch.setattr(parallel_state, "_ENABLE_CUSTOM_ALL_REDUCE", not disabled)
+    _configure_custom_all_reduce(ParallelConfig(disable_custom_all_reduce=disabled))
+    assert parallel_state._ENABLE_CUSTOM_ALL_REDUCE is not disabled

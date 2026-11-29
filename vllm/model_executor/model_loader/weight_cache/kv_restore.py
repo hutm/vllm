@@ -30,15 +30,24 @@ engine never rewrites KV the daemon is not told about:
   with a clear error. If the daemon itself is gone nobody can import the pool,
   and the engine keeps serving without restore.
 
-Only one engine at a time holds a pool; a second one runs without restore.
+Only one engine at a time writes a pool (the *writer*); another writer runs
+without restore. With `"kv_restore_role": "standby"` an engine instead maps
+the writer's pool next to it (no second copy, no writes) and stays idle until
+an orchestrator calls the `kv_restore_promote` engine utility. Promotion
+revokes the writer at once (it may be frozen rather than dead): the standby
+adopts the committed directory, and blocks the revoked writer may still write
+(allocated but uncommitted, or touched after revocation) are quarantined
+until its session closes plus a grace period.
 """
 
 import contextlib
 import hashlib
 import os
+import select
 import socket
 import struct
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -56,6 +65,7 @@ from vllm.model_executor.model_loader.weight_cache.ipc_backends.vmm_ipc import (
 )
 from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheKey
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -86,10 +96,30 @@ def set_send_timeout(sock: socket.socket, timeout_s: float) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, timeval)
 
 
+KV_RESTORE_ROLES = ("writer", "standby")
+# How long a standby waits for the writer's pool at startup.
+DEFAULT_STANDBY_WAIT_S = 1800.0
+
+
 def kv_restore_enabled(vllm_config: "VllmConfig") -> bool:
     load_config = vllm_config.load_config
     extra = load_config.model_loader_extra_config or {}
     return load_config.load_format == "ipc_cache" and bool(extra.get("kv_restore"))
+
+
+def kv_restore_role(vllm_config: "VllmConfig") -> str:
+    extra = vllm_config.load_config.model_loader_extra_config or {}
+    role = extra.get("kv_restore_role", "writer")
+    if role not in KV_RESTORE_ROLES:
+        raise ValueError(
+            f"kv_restore_role must be one of {KV_RESTORE_ROLES}, got {role!r}"
+        )
+    return role
+
+
+def kv_restore_wait_s(vllm_config: "VllmConfig") -> float:
+    extra = vllm_config.load_config.model_loader_extra_config or {}
+    return float(extra.get("kv_restore_wait_s", DEFAULT_STANDBY_WAIT_S))
 
 
 def _digest(parts: Any) -> str:
@@ -526,9 +556,17 @@ def _serve_standby(
 class KVRestoreClient:
     """A worker's KV session with its GPU's daemon."""
 
-    def __init__(self, socket_path: str, timeout: float = 60.0):
+    def __init__(
+        self,
+        socket_path: str,
+        timeout: float = 60.0,
+        role: str = "writer",
+        standby_wait_s: float = DEFAULT_STANDBY_WAIT_S,
+    ):
         self.socket_path = socket_path
         self.timeout = timeout
+        self.role = role
+        self.standby_wait_s = standby_wait_s
         self.session: socket.socket | None = None
         self.allocation: VmmAllocation | None = None
         self.restored = False
@@ -541,9 +579,13 @@ class KVRestoreClient:
         return sock
 
     def probe(self) -> dict | None:
+        """The pool this GPU's daemon holds. A standby waits for the writer
+        to deposit one."""
+        wait_s = self.standby_wait_s if self.role == "standby" else 0.0
         try:
             with self._connect() as sock:
-                send_msg(sock, {"cmd": "kv_probe"})
+                sock.settimeout(self.timeout + wait_s)
+                send_msg(sock, {"cmd": "kv_probe", "wait_s": wait_s})
                 return recv_msg(sock).get("pool")
         except OSError as e:
             logger.warning("KV restore: cannot reach the daemon (%s)", e)
@@ -554,12 +596,14 @@ class KVRestoreClient:
     ) -> torch.Tensor | None:
         """Return the KV backing buffer (restored or fresh), or None to let the
         engine allocate it normally (daemon busy or unreachable)."""
+        device_index = device.index if device.index is not None else 0
+        if self.role == "standby":
+            return self._attach_standby(key, nbytes, num_blocks, device_index)
         try:
             sock = self._connect()
         except OSError as e:
             logger.warning("KV restore: cannot reach the daemon (%s)", e)
             return None
-        device_index = device.index if device.index is not None else 0
         send_msg(
             sock,
             {
@@ -605,6 +649,64 @@ class KVRestoreClient:
             nbytes / (1 << 30),
         )
         return allocation.tensor()[:nbytes].view(torch.int8)
+
+    def _attach_standby(
+        self, key: str, nbytes: int, num_blocks: int, device_index: int
+    ) -> torch.Tensor:
+        """Map the writer's pool (waiting for its deposit) without writing it."""
+        sock = self._connect()
+        sock.settimeout(self.timeout + self.standby_wait_s)
+        send_msg(
+            sock,
+            {
+                "cmd": "kv_attach",
+                "role": "standby",
+                "key": key,
+                "nbytes": nbytes,
+                "num_blocks": num_blocks,
+                "wait_s": self.standby_wait_s,
+            },
+        )
+        reply = recv_msg(sock)
+        if reply["status"] != "standby":
+            sock.close()
+            raise RuntimeError(
+                f"KV restore standby: no matching KV pool from the writer "
+                f"({reply['status']}); the standby needs the writer's KV layout"
+            )
+        fds = reply["fds"]
+        try:
+            allocation = VmmAllocation(reply["size"], device_index, fds[0])
+        finally:
+            for fd in fds:
+                fd.close()
+        sock.settimeout(None)
+        self.session = sock
+        self.allocation = allocation
+        self.restored = True
+        self.generation = reply["generation"]
+        logger.info(
+            "KV restore: standby mapped the writer's KV cache (%.2f GiB)",
+            nbytes / (1 << 30),
+        )
+        return allocation.tensor()[:nbytes].view(torch.int8)
+
+    def promote(self, timeout_s: float) -> None:
+        """Become the pool's writer now, revoking a previous writer that is
+        still connected (`timeout_s` bounds the daemon round trip)."""
+        if self.role != "standby":
+            return
+        assert self.session is not None
+        self.session.settimeout(timeout_s)
+        send_msg(self.session, {"cmd": "kv_promote"})
+        reply = recv_msg(self.session)
+        self.session.settimeout(None)
+        if reply["status"] != "ok":
+            raise RuntimeError(
+                f"KV restore: the daemon no longer holds this standby's KV pool "
+                f"({reply['status']})"
+            )
+        self.role = "writer"
 
     def status(self) -> dict:
         return {
@@ -663,16 +765,34 @@ class KVRestoreBlockPool(BlockPool):
         # Reports not yet sent to the daemon, in order.
         self._outbox: list[dict] = []
         self._lost: KVRestoreLeaseLost | None = None
+        # block_id -> allocated (True) or freed (False) since the last report.
+        self._live_changes: dict[int, bool] = {}
+        # Blocks a revoked or dead writer may still write: held out of reuse.
+        self._quarantine: dict[int, KVCacheBlock] = {}
+        # Quarantined blocks still referenced by running requests here.
+        self._pending_quarantine: set[int] = set()
+        self._quarantine_grace_s = 2.0
+        self._quarantine_deadline: float | None = None
+        self._next_poll = 0.0
 
     def start_kv_restore(
-        self, socket_path: str, generations: list[str | None], restored: bool
+        self,
+        socket_path: str,
+        generations: list[str | None],
+        restored: bool,
+        timeout_s: float = 60.0,
+        quarantine_grace_s: float = 2.0,
+        revoke: bool = False,
     ) -> int:
-        """Open the directory session; import it if every worker re-attached
-        its previous KV pool. Returns the number of imported blocks."""
+        """Open the directory session; with `revoke` (a promoted standby)
+        take it over from a writer that may still be connected. If every
+        worker re-attached its previous KV pool, import the committed
+        directory and quarantine the blocks the previous writer may still
+        write. Returns the number of imported blocks."""
         if not self.enable_caching or None in generations:
             return 0
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(60)
+        sock.settimeout(timeout_s)
         sock.connect(socket_path)
         self._socket_path = socket_path
         send_msg(
@@ -681,6 +801,7 @@ class KVRestoreBlockPool(BlockPool):
                 "cmd": "kv_directory",
                 "key": directory_key(self),
                 "generations": list(generations),
+                "revoke": revoke,
             },
         )
         reply = recv_msg(sock)
@@ -691,7 +812,13 @@ class KVRestoreBlockPool(BlockPool):
         sock.settimeout(None)
         set_send_timeout(sock, self.send_timeout_s)
         self._session = sock
-        entries = reply["entries"] if restored else []
+        if not restored:
+            return 0
+        self._quarantine_grace_s = quarantine_grace_s
+        self._quarantine_ids(reply["quarantine"])
+        if self._quarantine and not reply["fenced_open"]:
+            self._quarantine_deadline = time.monotonic() + quarantine_grace_s
+        entries = reply["entries"]
         if not entries:
             return 0
         entries.sort()
@@ -704,8 +831,111 @@ class KVRestoreBlockPool(BlockPool):
         if stale:
             self._send({"op": "evict", "block_ids": stale})
             self._flush()
-        logger.info("KV restore: imported %d cached blocks", len(imported))
+        logger.info(
+            "KV restore: imported %d cached blocks, quarantined %d of the "
+            "previous writer",
+            len(imported),
+            len(self._quarantine) + len(self._pending_quarantine),
+        )
         return len(imported)
+
+    # -- quarantine -------------------------------------------------------
+
+    def _quarantine_ids(self, block_ids: list[int]) -> None:
+        """Hold blocks a revoked or dead writer may still write out of reuse
+        and out of the prefix cache."""
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+            if block.is_null or block_id in self._quarantine:
+                continue
+            if block.ref_cnt != 0:
+                # A running request already uses it (adopted, then evicted by
+                # the old writer): unavoidable race; keep it out of reuse.
+                self._pending_quarantine.add(block_id)
+                logger.warning(
+                    "KV restore: block %d is in use but the previous writer "
+                    "may rewrite it; quarantining it once freed",
+                    block_id,
+                )
+                continue
+            self._hold(block)
+
+    def _hold(self, block: KVCacheBlock) -> None:
+        self._maybe_evict_cached_block(block)
+        self.free_block_queue.remove(block)
+        block.ref_cnt = 1
+        self._quarantine[block.block_id] = block
+        self._live_changes.pop(block.block_id, None)
+
+    def release_quarantine(self) -> int:
+        """Return quarantined blocks to the free pool. Returns their number."""
+        blocks = list(self._quarantine.values())
+        self._quarantine.clear()
+        self._pending_quarantine.clear()
+        self._quarantine_deadline = None
+        if not blocks:
+            return 0
+        for block in blocks:
+            block.ref_cnt = 0
+        self.free_block_queue.append_n(blocks)
+        self._send({"op": "live", "alloc": [], "free": [b.block_id for b in blocks]})
+        logger.info("KV restore: released %d quarantined blocks", len(blocks))
+        return len(blocks)
+
+    def _poll_daemon(self) -> None:
+        """Apply what the daemon pushed: blocks a revoked writer touched
+        after promotion, and its disconnect (which starts the grace)."""
+        now = time.monotonic()
+        if self._session is None or now < self._next_poll:
+            return
+        self._next_poll = now + 0.005
+        try:
+            while select.select([self._session], [], [], 0)[0]:
+                msg = recv_msg(self._session)
+                if msg.get("op") == "quarantine":
+                    self._quarantine_ids(msg["block_ids"])
+                elif msg.get("op") == "fenced_closed":
+                    self._quarantine_deadline = now + self._quarantine_grace_s
+        except (OSError, EOFError) as e:
+            logger.warning("KV restore: lost the directory session (%s)", e)
+            self._session = None
+
+    def _maybe_release_quarantine(self) -> None:
+        self._poll_daemon()
+        if (
+            self._quarantine_deadline is not None
+            and time.monotonic() >= self._quarantine_deadline
+        ):
+            self.release_quarantine()
+
+    def get_num_free_blocks(self) -> int:
+        self._maybe_release_quarantine()
+        return super().get_num_free_blocks()
+
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        self._maybe_release_quarantine()
+        return super().get_new_blocks(num_blocks)
+
+    # -- live blocks ------------------------------------------------------
+
+    def on_blocks_allocated(self, blocks: list[KVCacheBlock]) -> None:
+        if self._session is None:
+            return
+        for block in blocks:
+            if not block.is_null:
+                self._live_changes[block.block_id] = True
+
+    def on_blocks_released(self, blocks: list[KVCacheBlock]) -> None:
+        if self._session is None:
+            return
+        for block in blocks:
+            if block.is_null:
+                continue
+            if block.block_id in self._pending_quarantine:
+                self._pending_quarantine.discard(block.block_id)
+                self._hold(block)
+            else:
+                self._live_changes[block.block_id] = False
 
     # -- daemon reports ---------------------------------------------------
 
@@ -788,6 +1018,17 @@ class KVRestoreBlockPool(BlockPool):
         self._check_lease()
         if self._session is None:
             return
+        if self._live_changes:
+            # Before the step runs: a dead writer's in-flight blocks must be
+            # known to whoever takes the pool over.
+            changes, self._live_changes = self._live_changes, {}
+            self._send(
+                {
+                    "op": "live",
+                    "alloc": [b for b, live in changes.items() if live],
+                    "free": [b for b, live in changes.items() if not live],
+                }
+            )
         self._in_flight[id(scheduler_output)] = self._unsealed
         self._unsealed = []
         # The evictions this step's allocations caused reach the daemon before

@@ -1,15 +1,21 @@
 ### Motivation.
 
-Fast Start (`#54921`, with `vllm preload` in `#56680`; tracker `#56049`) lets a restarted engine skip loading its weights: a per-GPU daemon holds them and the new engine maps them. The engine still comes back with an empty KV cache, so every prompt it served before is computed again, right after a crash or a rolling restart, while traffic is coming back.
+**The problem.** When a vLLM engine restarts, it loses everything it had learned about recent prompts.
 
-The daemon already outlives the engine. If it also held the engine's KV memory, the next engine could map the same bytes and keep serving from the old prefix cache, with nothing copied or recomputed. This RFC proposes that as v1 ("restart survival"):
+A serving engine keeps the attention state of recent prompts in its KV cache. With prefix caching, a new request that starts with the same text (a long system prompt, a chat history, a shared document) reuses that state instead of computing it again. On a busy server this cache is what keeps time-to-first-token low.
 
-- The KV cache and the prefix cache survive an engine restart, including `kill -9`, as long as the `vllm preload` daemon keeps running.
-- Opt-in; nothing changes for anyone who does not turn it on.
-- One engine writes to a pool at a time.
-- No orchestrator needed: a plain `vllm serve` restarted by a script or by Kubernetes gets it.
+Engines restart for ordinary reasons: a crash, an out-of-memory kill, a node drain, a rolling upgrade. Fast Start (`#54921`, `vllm preload` in `#56680`, tracker `#56049`) already makes the restart itself cheap: a small daemon keeps the model weights in GPU memory, and the new engine maps them instead of loading them from disk. But the KV cache is still thrown away. The restarted engine starts cold, so every request that arrives in the next minutes computes its whole prompt again, at the moment when traffic that queued up during the outage is arriving all at once.
 
-A phase 2 ("warm standby") works in a prototype and would get its own RFC.
+**The idea.** The weight-cache daemon already outlives the engine on the same GPU. If it also kept the engine's KV memory, the next engine could map the same memory and carry on with the old prefix cache. No KV is copied to the CPU, written to disk or recomputed; the bytes never leave the GPU.
+
+**What this RFC proposes (v1, "restart survival"):**
+
+- The KV cache and the prefix cache survive an engine restart, including a crash or `kill -9`, as long as the `vllm preload` daemon keeps running.
+- It is opt-in. Nothing changes for anyone who does not turn it on.
+- Only one engine writes to a given KV pool at a time.
+- It needs no orchestrator: a plain `vllm serve` restarted by a script or by Kubernetes gets it.
+
+A second step, a warm standby engine that takes over from a failed one within about a second, already works in a prototype. It is summarised at the end and would get its own RFC.
 
 Related work we know of, and how it differs:
 
@@ -158,5 +164,3 @@ The prototype and this write-up were prepared with AI assistance; we have review
 ### Before submitting a new issue...
 
 - [x] Make sure you already searched for relevant issues, and asked the chatbot living at the bottom right corner of the [documentation page](https://docs.vllm.ai/en/latest/), which can answer lots of frequently asked questions.
-
-

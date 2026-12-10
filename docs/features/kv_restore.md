@@ -85,6 +85,23 @@ value for every engine.
 | The engine is killed while decoding | The next engine restores the committed blocks only |
 | The daemon stops while the engine runs | The engine keeps serving, and there is nothing to restore after it exits |
 
+## Dropping the retained KV cache
+
+`vllm preload --kv-drop` makes every daemon in the socket directory free the
+KV cache it retains:
+
+```bash
+vllm preload --kv-drop [--weight-cache-socket-dir DIR]
+```
+
+The command prints one line per daemon and exits with status 0 if every daemon
+dropped its cache (or held none), 1 if an engine was still attached to one, and
+2 if no daemon could be reached. While an engine is attached, the daemon
+refuses; add `--force` to drop its cache anyway. The engine keeps its own
+mapping until it exits, but it can no longer report to the daemon. The GPU
+memory is released once the daemon and the engines have released it. The next
+engine starts with an empty KV cache.
+
 ## For developers
 
 The prefix cache is restored through the [block pool hooks and

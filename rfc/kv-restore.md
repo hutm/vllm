@@ -19,9 +19,11 @@ A second step, a warm standby engine that takes over from a failed one within ab
 
 Related work we know of, and how it differs:
 
-- The Fast Start tracker (`#56049`) has no KV item. Its open "Supervised restarts" item (restart only the engine while the daemon keeps the weights) is complementary: a supervised restart with KV restore on would keep the prefix cache too.
+- The Fast Start tracker (`#56049`) has no KV item. Its open "Supervised restarts" item (restart only the engine while the daemon keeps the weights) is complementary: a supervised restart with KV persistence on would keep the prefix cache too.
 - KV offloading and connectors (RFC `#19854`, LMCache, Mooncake, NIXL) copy KV to another tier and back. `#50265` (merged) recomputes the KV of unfinished requests on engines that survived a fault.
 - Engine snapshots and process checkpoints (`#51360`, `#62570`, `#64186`, merged) restore a process checkpointed on purpose, not the KV of one that crashed. `#57810` (merged) keeps an offloaded KV tier across pause and sleep, not a restart. The RL fault-tolerance RFC (`#69590`, open) re-syncs weights; it keeps no KV.
+
+Naming: vLLM already uses "KV restore" for copying offloaded KV back from CPU to GPU. To avoid confusion this RFC calls the feature *KV persistence* (the KV cache persists across an engine restart). Code identifiers such as the `kv_restore` loader option keep their current names for now; we are happy to rename them if reviewers prefer.
 
 If we missed an existing mechanism, please point us to it.
 
@@ -83,7 +85,7 @@ A pool is reused only if everything that decides what its bytes mean is identica
 
 #### Engine changes
 
-Small, and inert unless KV restore is on:
+Small, and inert unless KV persistence is on:
 
 - **KV backing allocation** builds on the existing fd export path (`#66674`, and `#68210`, which added `VmmDriver.export_fd` / `import_fd` and the fd-shared `VmmAllocation`; both merged). v1 adds no export mechanism: it passes a caller-supplied allocator to `allocate_kv_cache` (the `allocate=` callback of the extensible KV cache, `#56492`) and backs it with one `VmmAllocation`.
 - **BlockPool hooks.** Callbacks for blocks allocated, released, cached and evicted, and the step boundaries `on_step_scheduled(output)` and `on_step_output_processed(output)`, which the scheduler calls. A `KVRestoreBlockPool` subclass uses them; restore selects it through a `block_pool_cls` cache config field, with no CLI flag.
@@ -101,7 +103,7 @@ KV events (`BlockStored` / `BlockRemoved`, and the snapshots proposed in `#50134
 
 #### Compared with offloading and connectors
 
-Complementary. Offloading, LMCache, Mooncake and NIXL copy KV to CPU, disk or a remote store and copy it back per hit, and keep only what was stored before a crash; they work across GPUs and nodes and beyond HBM. KV restore keeps everything committed before the crash in the same GPU memory and maps it at startup with no copy, but only on the same GPU and within the HBM pool. A connector still sees ordinary blocks, so an offload tier can sit behind a restored cache.
+Complementary. Offloading, LMCache, Mooncake and NIXL copy KV to CPU, disk or a remote store and copy it back per hit, and keep only what was stored before a crash; they work across GPUs and nodes and beyond HBM. KV persistence keeps everything committed before the crash in the same GPU memory and maps it at startup with no copy, but only on the same GPU and within the HBM pool. A connector still sees ordinary blocks, so an offload tier can sit behind a restored cache.
 
 #### Results
 
@@ -109,7 +111,9 @@ Complementary. Offloading, LMCache, Mooncake and NIXL copy KV to CPU, disk or a 
 - **Standby stall (Qwen3-0.6B, TP2, one node):** 0.17 to 0.26 s in 35 of 36 trials. In the remaining trial the engine was promoted 0.15 s after the fault, but the orchestrator took 1.8 s to route to it again, so the stall was 2.17 s. The stall is how long streams that were generating when the active engine was killed stop producing tokens before the promoted standby continues them.
 - **Standby, large model (Qwen3-235B-A22B-FP8 on B200, TP4, one node, through NVIDIA Dynamo, `ai-dynamo/dynamo#15954`, open):** stall 0.72 to 1.05 s in 18 of 20 trials; in the other two the stall began 11 to 13 s after the fault, which we have not explained yet. Requests queued at the fault wait longer, because the frontend holds them until the promoted engine registers: the first new request got its first token 8.3 to 9.1 s after the fault in 15 of 18 trials (median 8.6 s, extremes 7.1 and 13.3 s).
 
-A restart still pays for process start, engine init and CUDA graph capture; KV restore removes the weight load and the prompt recomputation, not those, so we do not claim a faster time to ready. Multi-node runs (TP8, TP16) are being re-measured; they are not needed to evaluate v1.
+Exact-output checks after a restart run with `VLLM_BATCH_INVARIANT=1`, as `tests/AGENTS.md` asks: without it, a prefill that hits the prefix cache and a cold prefill can differ numerically and flip a greedy token. We see the same flips on unmodified upstream main, and per-step logprobs show the restored KV itself is exact.
+
+A restart still pays for process start, engine init and CUDA graph capture; KV persistence removes the weight load and the prompt recomputation, not those, so we do not claim a faster time to ready. Multi-node runs (TP8, TP16) are being re-measured; they are not needed to evaluate v1.
 
 #### Limits in v1
 
@@ -130,14 +134,14 @@ Each PR is at most about 300 source lines.
 
 1. `up/vllm-restart/02-block-pool-hooks`: [Core] BlockPool lifecycle hooks and a selectable block pool class
 2. `up/vllm-restart/03-prefix-cache-import`: [Core] Add BlockPool.import_cached_blocks for KV produced outside the scheduler
-3. `up/vllm-restart/04-kv-restore-daemon-store`: [Feature] Weight cache daemon: hold KV cache memory and a prefix directory for KV restore
-4. `up/vllm-restart/05-kv-restore-engine-session`: [Feature] KV restore: the engine's KV session, prefix directory stream and BlockPool subclass
+3. `up/vllm-restart/04-kv-restore-daemon-store`: [Feature] Weight cache daemon: hold KV cache memory and a prefix directory for KV persistence
+4. `up/vllm-restart/05-kv-restore-engine-session`: [Feature] KV persistence: the engine's KV session, prefix directory stream and BlockPool subclass
 5. `up/vllm-restart/06-kv-restore-engine-wiring`: [Feature] Weight cache: keep the KV cache and prefix cache across engine restarts
-6. `up/vllm-restart/07-preload-kv-drop`: [Feature] vllm preload: add --kv-drop to release the KV cache retained for KV restore
-7. `up/vllm-restart/08-kv-restore-warm-kernels`: [Bugfix] KV restore: warm kernels on a restored KV cache with writes on the null block
-8. `up/vllm-restart/09-kv-restore-restart-e2e`: [Test] KV restore: end-to-end `vllm serve` crash and restart
-9. `up/vllm-restart/10-kv-restore-fail-closed`: [Bugfix] KV restore: batch daemon reports and fail closed on a lost lease
-10. `up/vllm-restart/11-preload-kv-drop-e2e`: [Test] KV restore: end-to-end `vllm preload --kv-drop`
+6. `up/vllm-restart/07-preload-kv-drop`: [Feature] vllm preload: add --kv-drop to release the KV cache retained for KV persistence
+7. `up/vllm-restart/08-kv-restore-warm-kernels`: [Bugfix] KV persistence: warm kernels on a restored KV cache with writes on the null block
+8. `up/vllm-restart/09-kv-restore-restart-e2e`: [Test] KV persistence: end-to-end `vllm serve` crash and restart
+9. `up/vllm-restart/10-kv-restore-fail-closed`: [Bugfix] KV persistence: batch daemon reports and fail closed on a lost lease
+10. `up/vllm-restart/11-preload-kv-drop-e2e`: [Test] KV persistence: end-to-end `vllm preload --kv-drop`
 
 Two small independent `vllm preload` bugfixes go in separately: cap the daemons' CPU threads like engine workers, and honor `--disable-custom-all-reduce` in the daemons.
 
@@ -153,11 +157,11 @@ liusy58, Isotr0py, njhill, heheda12345, WoosukKwon, orozery
 
 Questions we would like input on:
 
-- Should KV restore stay in `--model-loader-extra-config`, or become its own flag (for example `--kv-restore`)?
+- Should KV persistence stay in `--model-loader-extra-config`, or become its own flag (for example `--kv-restore`)?
 - Should the BlockPool callbacks be methods on a subclass, as proposed, or a listener object?
 - Should graceful shutdown keep the pool (proposed) or drop it by default?
 - Should `--kv-drop` be a `vllm preload` flag (proposed) or an HTTP route next to the daemon's `/health` (`#58552`)?
-- How should KV restore compose with the extensible KV cache (`#56492`)? Today restore turns it off, and a standby needs a fixed, shared KV size. Should restore define a fixed-size mode of the extensible cache, or keep a separate allocation path?
+- How should KV persistence compose with the extensible KV cache (`#56492`)? Today restore turns it off, and a standby needs a fixed, shared KV size. Should restore define a fixed-size mode of the extensible cache, or keep a separate allocation path?
 
 The prototype and this write-up were prepared with AI assistance; we have reviewed and tested them.
 

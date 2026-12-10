@@ -228,6 +228,16 @@ Blocks are cached when they are scheduled, before the forward pass writes them.
 Once `on_step_output_processed` runs for a step, the KV of the blocks that were
 cached before that step was scheduled is complete.
 
+`BlockPool.import_cached_blocks(block_hashes, block_ids, num_tokens=None)` makes
+KV that the scheduler did not compute (memory that outlived the previous engine
+process, a restored snapshot, a transfer written straight into blocks) prefix
+cache hits. It registers free blocks under the given hashes and puts them at the
+most recently used end of the free queue. It skips the null block, blocks in
+use and hashes that are already cached elsewhere, evicts the stale entries of
+the target blocks first, and returns the ids it imported. It emits no KV events
+and calls no hooks other than `on_cached_block_evicted`, because the caller owns
+the external state it imports from.
+
 ## Example
 
 In this example, we assume the block size is 4 (each block can cache 4 tokens), and we have 10 blocks in the KV-cache manager in total.

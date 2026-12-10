@@ -1054,6 +1054,10 @@ class EngineCore:
                 aux_connector = self.scheduler.aux_output_connector  # type: ignore
                 if (metadata := aux_connector.flush_metadata()) is not None:
                     self.collective_rpc("flush_aux_output", args=(metadata,))
+            kv_cache_manager = getattr(self.scheduler, "kv_cache_manager", None)
+            block_pool = getattr(kv_cache_manager, "block_pool", None)
+            if block_pool is not None:
+                block_pool.on_scheduler_paused()
             if preparing:
                 checkpoint_resources.prepare(self, self._checkpoint_release_weights)
                 self._checkpoint_state = CheckpointState.PREPARED

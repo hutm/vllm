@@ -16,12 +16,28 @@ of the engine process, as long as the `vllm preload` daemon keeps running:
 - A restarted engine whose KV layout matches attaches to the same memory
   (no zero-fill) and imports the directory into its prefix cache.
 
+The directory session is the writer lease, and the directory is only as good
+as the engine's reports: a block's hash must be retracted before its memory is
+rewritten, or the next engine would import hashes over other data. So the
+engine never rewrites KV the daemon is not told about:
+
+- Reports are queued in memory as blocks are cached and evicted, and sent in
+  one batch per scheduler step, before that step is dispatched. The scheduler
+  never touches the socket per block, and each send is bounded by a timeout.
+- If the session is lost while the daemon is alive (it stopped reading, closed
+  the session, or revoked the lease), the engine fails closed: it raises
+  `KVRestoreLeaseLost` before dispatching another step, which ends the engine
+  with a clear error. If the daemon itself is gone nobody can import the pool,
+  and the engine keeps serving without restore.
+
 Only one engine at a time holds a pool; a second one runs without restore.
 """
 
+import contextlib
 import hashlib
 import os
 import socket
+import struct
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -49,6 +65,23 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 KV_RESTORE_BLOCK_POOL = "vllm.preload.kv_restore.KVRestoreBlockPool"
+
+
+# Bound on one send to the daemon; a daemon that does not read for this long
+# has stopped serving the lease.
+DEFAULT_SEND_TIMEOUT_S = 10.0
+
+
+class KVRestoreLeaseLost(RuntimeError):
+    """The engine can no longer tell the daemon what it writes to the KV pool."""
+
+
+def set_send_timeout(sock: socket.socket, timeout_s: float) -> None:
+    """Make sends on a blocking socket fail after `timeout_s` (receives keep
+    blocking), so a peer that stops reading cannot hang the sender."""
+    seconds = int(timeout_s)
+    timeval = struct.pack("ll", seconds, int((timeout_s - seconds) * 1e6))
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, timeval)
 
 
 def kv_restore_enabled(vllm_config: "VllmConfig") -> bool:
@@ -455,14 +488,20 @@ class KVRestoreBlockPool(BlockPool):
 
     Blocks cached while step N is scheduled are committed when step N's
     output is processed, i.e. after the GPU has written them. Evictions are
-    sent synchronously, before the block can be rewritten.
+    sent before the step that may rewrite the block is dispatched. Reports are
+    batched per step; see the module docstring for the failure rule.
     """
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._session: socket.socket | None = None
+        self._socket_path: str | None = None
+        self.send_timeout_s = DEFAULT_SEND_TIMEOUT_S
         self._unsealed: list[tuple[int, Any, int | None]] = []
         self._in_flight: dict[int, list[tuple[int, Any, int | None]]] = {}
+        # Reports not yet sent to the daemon, in order.
+        self._outbox: list[dict] = []
+        self._lost: KVRestoreLeaseLost | None = None
 
     def start_kv_restore(
         self, socket_path: str, generations: list[str | None], restored: bool
@@ -474,6 +513,7 @@ class KVRestoreBlockPool(BlockPool):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(60)
         sock.connect(socket_path)
+        self._socket_path = socket_path
         send_msg(
             sock,
             {
@@ -488,6 +528,7 @@ class KVRestoreBlockPool(BlockPool):
             logger.warning("KV restore: directory held by another engine")
             return 0
         sock.settimeout(None)
+        set_send_timeout(sock, self.send_timeout_s)
         self._session = sock
         entries = reply["entries"] if restored else []
         if not entries:
@@ -501,17 +542,77 @@ class KVRestoreBlockPool(BlockPool):
         stale = sorted({b for b, _, _ in entries} - set(imported))
         if stale:
             self._send({"op": "evict", "block_ids": stale})
+            self._flush()
         logger.info("KV restore: imported %d cached blocks", len(imported))
         return len(imported)
 
+    # -- daemon reports ---------------------------------------------------
+
     def _send(self, msg: dict) -> None:
-        if self._session is None:
+        """Queue a report; `_flush` sends it."""
+        if self._session is not None:
+            self._outbox.append(msg)
+
+    def _flush(self) -> None:
+        """Send the queued reports, merging neighbours of the same kind, with
+        a bounded wait. A failure is a lost lease (see `_lease_lost`)."""
+        self._check_lease()
+        if not self._outbox:
             return
+        outbox, self._outbox = self._outbox, []
+        batch: list[dict] = []
+        for msg in outbox:
+            merge = {"evict": "block_ids", "commit": "blocks"}.get(msg["op"])
+            if batch and merge and batch[-1]["op"] == msg["op"]:
+                batch[-1] = {**batch[-1], merge: batch[-1][merge] + msg[merge]}
+            else:
+                batch.append(msg)
         try:
-            send_msg(self._session, msg)
+            assert self._session is not None
+            for msg in batch:
+                send_msg(self._session, msg)
         except OSError as e:
-            logger.warning("KV restore: lost the directory session (%s)", e)
-            self._session = None
+            self._lease_lost(f"sending to the daemon failed: {e!r}")
+
+    def _check_lease(self) -> None:
+        if self._lost is not None:
+            raise self._lost
+
+    def _lease_lost(self, reason: str) -> None:
+        """The session is gone. If the daemon is alive, stop (raise): it holds
+        a directory this engine can no longer keep true. If the daemon is gone
+        nobody can import the pool, so keep serving without restore."""
+        session, self._session = self._session, None
+        self._outbox.clear()
+        if session is not None:
+            with contextlib.suppress(OSError):
+                session.close()
+        if not self._daemon_reachable():
+            logger.warning(
+                "KV restore: the daemon is gone (%s); serving without restore", reason
+            )
+            return
+        self._lost = KVRestoreLeaseLost(
+            f"KV restore: lost the writer lease ({reason}) while the weight cache "
+            "daemon is still running. This engine can no longer report which "
+            "blocks it rewrites, so it stops instead of letting the next engine "
+            "import hashes over rewritten KV."
+        )
+        logger.error("%s", self._lost)
+        raise self._lost
+
+    def _daemon_reachable(self) -> bool:
+        if self._socket_path is None:
+            return False
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(1.0)
+        try:
+            probe.connect(self._socket_path)
+            return True
+        except OSError:
+            return False
+        finally:
+            probe.close()
 
     def on_blocks_cached(self, blocks, kv_cache_group_id: int) -> None:
         if self._session is None:
@@ -523,10 +624,14 @@ class KVRestoreBlockPool(BlockPool):
                 )
 
     def on_step_scheduled(self, scheduler_output: "SchedulerOutput") -> None:
+        self._check_lease()
         if self._session is None:
             return
         self._in_flight[id(scheduler_output)] = self._unsealed
         self._unsealed = []
+        # The evictions this step's allocations caused reach the daemon before
+        # the step is dispatched and can rewrite the blocks.
+        self._flush()
 
     def on_step_output_processed(self, scheduler_output: "SchedulerOutput") -> None:
         batch = self._in_flight.pop(id(scheduler_output), None)
@@ -541,6 +646,7 @@ class KVRestoreBlockPool(BlockPool):
         ]
         if committed:
             self._send({"op": "commit", "blocks": committed})
+            self._flush()
 
     def on_cached_block_evicted(self, block, block_hashes) -> None:
         if self._session is None:
@@ -556,4 +662,5 @@ class KVRestoreBlockPool(BlockPool):
             self._unsealed.clear()
             self._in_flight.clear()
             self._send({"op": "clear"})
+            self._flush()
         return reset

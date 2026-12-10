@@ -1459,3 +1459,14 @@ def test_clearing_pause_keeps_mm_cache_only_for_keep(mode: str):
         assert resets == ["reset_encoder_cache"]
     else:
         assert resets == ["reset_mm_cache", "reset_encoder_cache"]
+
+
+def test_unpromoted_kv_restore_standby_rejects_requests():
+    """A standby maps the writer's live KV pool; a request it schedules would
+    write into blocks the writer is serving from."""
+    core = object.__new__(EngineCore)
+    core._kv_restore_standby = True
+    core._kv_restore_promoted = False
+
+    with pytest.raises(RuntimeError, match="until the engine is promoted"):
+        core.preprocess_add_request(MagicMock())
